@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { isJunkPath, testSandboxAvailable, testSandboxProfile, inTestSandbox, runEnv, checkCommand, frameworkCheckCommand, checksOnlyRunner, copyProject, parseTestOutcomes, runCommand, detectTestRunner, draftAcceptance, judgeFailingChecks, setupOnly, readTestOutput, runAcceptance, runTests, missingTool, type ModelClient, type TestRunner } from "apex-verify-engine";
+import { acceptancePrompt, isJunkPath, testSandboxAvailable, testSandboxProfile, inTestSandbox, runEnv, checkCommand, frameworkCheckCommand, checksOnlyRunner, copyProject, parseTestOutcomes, runCommand, detectTestRunner, draftAcceptance, judgeFailingChecks, setupOnly, readTestOutput, runAcceptance, runTests, missingTool, type ModelClient, type TestRunner } from "apex-verify-engine";
 import { assertSafeDiff } from "./safe-diff.js";
 import { looksSecret, redactingClient } from "./redact.js";
 import { readRegularFile, stateDir, writePrivateFile } from "./state.js";
@@ -20,6 +20,94 @@ export function taskRemovesTests(task: string): boolean {
 export function setupErrors(out: string): string {
   const re = /Cannot find module|ERR_MODULE_NOT_FOUND|ModuleNotFoundError|No module named|ImportError|ENOENT|no such file|go\.mod file not found|cannot find package|is not defined|Cannot use import statement|require is not defined|^1\.\.0$|no tests ran|collected 0 items/i;
   return [...new Set(out.split("\n").filter((l) => re.test(l)).map((l) => l.trim().replace(/\/(?:private\/)?(?:var|tmp)\/[^\s'"]+\/(?:p|n|o)\//g, "")))].slice(0, 8).join("\n").slice(0, 1200);
+}
+
+/**
+ * Where the checks' own setup error was raised inside the project (not the check file, not an installed package): the
+ * project file and line from a Python traceback or a JS stack, deepest first. Its original code goes to a fresh set of
+ * checks, so it can use names the project accepts (measured: OpenJarvis, every check saved a credential under a made-up
+ * key, "Unknown credential key 'TOKEN' for tool 'notes'", and the fresh set made up others).
+ */
+export function raisedIn(out: string, isCheck: (p: string) => boolean): Array<{ file: string; line: number }> {
+  const hits: Array<{ file: string; line: number }> = [];
+  // pytest colours its frames: the colour codes sit between a file and its line number (measured: OpenJarvis, no frame found).
+  for (const m of out.replace(/\x1b\[[0-9;]*m/g, "").matchAll(/File "([^"]+)", line (\d+)|\(?((?:\/|[A-Za-z]:\\)[^\s():]+\.(?:[cm]?[jt]sx?|py)):(\d+)(?::\d+)?\)?/g)) {
+    const file = (m[1] ?? m[3] ?? "").replace(/\\/g, "/"), line = Number(m[2] ?? m[4]);
+    if (!file || /(?:site-packages|dist-packages|node_modules|\/lib\/python\d|<frozen|node:internal)/.test(file) || isCheck(file)) continue;
+    hits.push({ file, line });
+  }
+  const seen = new Set<string>();
+  return hits.reverse().filter((h) => !seen.has(h.file) && seen.add(h.file)).slice(0, 2);
+}
+
+/** Failure messages the new code shares with the old: they come from the check's own setup, not from the change. Quoted
+ *  values are masked, so one error raised for each check's own made-up name is still one shared error (measured:
+ *  OpenJarvis, "Unknown credential key 'X' for tool 'Y'" with a new X, Y in every check). */
+export function sharedErrors(now: string[], old: string[]): string {
+  const shape = (m: string) => process.env.APEX_SHAPE_MATCH === "0" ? m : m.replace(/'[^']*'|"[^"]*"|`[^`]*`/g, "'…'");
+  const oldShapes = new Set(old.map(shape));
+  return [...new Set(now.filter((m) => m && (old.includes(m) || oldShapes.has(shape(m)))))].slice(0, 3).join("\n");
+}
+
+/** A failure that says the caller passed the wrong arguments (Python and JavaScript wording), not that behaviour is wrong. */
+export function callShapeError(msg: string): boolean {
+  return process.env.APEX_CALL_SHAPE !== "0" && /missing #? ?required (?:positional|keyword-only) argument|got an unexpected keyword argument|takes (?:from )?#?(?: to #)? positional arguments? but #? ?(?:was|were) given|is not a constructor|No such (?:command|option)/i.test(msg)
+    // Using a project-defined object as a tuple or list: the check guessed the shape of what the code returns (measured:
+    // OpenJarvis, every check unpacked a BgStatus dataclass; a correct fix blocked). Built-in types (None, int) never count.
+    || (process.env.APEX_RETURN_SHAPE !== "0" && /'(?!NoneType'|int'|float'|bool'|str'|bytes'|list'|dict'|tuple'|set'|function'|method'|type'|module')[A-Z]\w*' object is not (?:iterable|subscriptable)/.test(msg));
+}
+
+/** A pytest run that printed progress (at least one passing dot) but never its closing summary line: it was cut short
+ *  (killed, hung, or crashed the interpreter), so its count says nothing (measured: OpenJarvis MCP, "....F..." then
+ *  nothing, read as one failing check with no name; a correct fix blocked). */
+export function unfinishedRun(out: string): boolean {
+  if (process.env.APEX_UNFINISHED === "0") return false;
+  const t = out.replace(/\x1b\[[0-9;]*m/g, "");
+  return /^[.FEsxX]*\.[.FEsxX]*(?:\s|\/|$)/m.test(t) && !/\b\d+ (?:passed|failed|errors?|skipped)\b[^\n]* in [\d.]+s/.test(t) && !/^(?:PASSED|FAILED|ERROR) /m.test(t);
+}
+
+/** A failure that is the sandbox refusing a write outside the project (the home folder is read-only while checks run),
+ *  not behaviour (measured: OpenJarvis, every check stopped on PermissionError for ~/.openjarvis; a correct fix blocked). */
+export function sandboxDenied(msg: string): boolean {
+  return process.env.APEX_SANDBOX_DENIED !== "0" && /PermissionError|EACCES|EPERM|Operation not permitted|Read-only file system/i.test(msg);
+}
+
+/** Whether the task names a package (its top-level name, with - and _ alike): then its absence is what is under test. */
+export function taskNamesModule(task: string, mod: string): boolean {
+  if (process.env.APEX_TASK_MODULE === "0") return false;
+  const norm = (x: string) => x.toLowerCase().replace(/[-_]+/g, "_");
+  const top = norm(mod.split(".")[0]!);
+  return top.length >= 3 && new RegExp(`(?:^|[^a-z0-9_])${top}(?:$|[^a-z0-9_])`).test(norm(task));
+}
+
+/** A run where every test skipped itself and none passed, failed or errored: the first skip reason, else null. */
+export function allSkipped(out: string): string | null {
+  const t = out.replace(/\x1b\[[0-9;]*m/g, "");
+  const summary = [...t.matchAll(/^=*\s*((?:\d+ \w+(?:, )?)+) in [\d.]+s/gm)].pop()?.[1] ?? "";
+  if (!/\b\d+ skipped\b/.test(summary) || /\b\d+ (?:passed|failed|errors?|xfailed|xpassed)\b/.test(summary)) return null;
+  return (/^SKIPPED \[\d+\] [^:]+:\d+: (.+)$/m.exec(t)?.[1] ?? "skipped").slice(0, 160);
+}
+
+/** A failure that says a name was registered twice: a check's own setup repeating a registration, not behaviour. */
+export function duplicateEntryError(msg: string): boolean {
+  return process.env.APEX_CALL_SHAPE !== "0" && /already (?:has an entry|registered|exists in (?:the )?registry)|duplicate (?:registration|entry) for/i.test(msg);
+}
+
+/** Tool warnings that say nothing about a check (ts-jest's config WARN lines filled caprover's evidence, hiding the failing
+ *  check itself). */
+export function stripToolNoise(out: string): string {
+  return out.split("\n").filter((l) => !/ts-jest\[[^\]]*\] \(WARN\)|^\s*(?:npm )?warn(?:ing)?\b.*deprecat|ExperimentalWarning/i.test(l.replace(/\x1b\[[0-9;]*m/g, ""))).join("\n");
+}
+
+/** The lines of a type-checker's output that report an error. "error" must be a word or the line must carry a TS code:
+ *  a file named ErrorBoundary.tsx in tsc's closing "Errors  Files" table is not an error (measured: qiankun, blocked for
+ *  "1  packages/.../ErrorBoundary.tsx:3", a summary row whose count changed). Sandbox refusals are the environment. */
+export function typeErrorLines(out: string): string[] {
+  return out.split("\n").filter((l) => {
+    const t = l.replace(/\x1b\[[0-9;]*m/g, "");
+    if (/^\s*Errors\s+Files\s*$/.test(t) || /^\s*\d+\s+\S+:\d+\s*$/.test(t)) return false;
+    return /\berror\b|\bTS\d{3,}\b/i.test(t) && !/EPERM|EACCES|operation not permitted/i.test(t);
+  });
 }
 
 /** Whether a test runner of this kind can say anything about changed source files (no source changed: any runner). */
@@ -160,16 +248,68 @@ async function depsMissing(root: string): Promise<string | null> {
  */
 export type Verdict = "ready" | "not_ready" | "unknown";
 
+/** Which package.json script is the project's own type check: `typecheck`, or else a script named for types that runs tsc
+ *  or vue-tsc itself (measured: naive-ui's "lint:src-type", tsc -b tsconfig.esm.json, clean before and after its fix, while
+ *  a plain tsc --noEmit on the root tsconfig reported errors the project never checks for, and blocked the fix). */
+/** Two numbers past 2^53 that are at most a few float steps apart: no float comparison can tell them apart reliably. */
+export function beyondFloat(expected?: string, actual?: string): boolean {
+  const num = (v?: string) => (v !== undefined && /^\s*-?\d+(?:\.\d+)?(?:e[+-]?\d+)?n?\s*$/i.test(v) ? Number(v.replace(/n\s*$/, "")) : NaN);
+  const a = num(expected), b = num(actual);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || a === b || Math.abs(a) < 2 ** 53) return false;
+  const ulp = 2 ** (Math.floor(Math.log2(Math.abs(a))) - 52);
+  return Math.abs(a - b) <= 4 * ulp;
+}
+
+export function typeScript(scripts: Record<string, unknown>): string | null {
+  if (typeof scripts.typecheck === "string") return "typecheck";
+  for (const [k, v] of Object.entries(scripts)) {
+    if (typeof v !== "string" || !/type/i.test(k) || /build|watch|demo|site|docs?\b|test|fix/i.test(k)) continue;
+    if (/^\s*(?:cross-env\s+(?:\S+=\S+\s+)*)?(?:vue-)?tsc\b/.test(v) && !/--watch|\s-w\b/.test(v)) return k;
+  }
+  return null;
+}
 /** The project's own type check, when it has one: the `typecheck` script, or `tsc --noEmit` with a tsconfig. A dangling import or a type error can leave every test green and still break the build. */
 async function typecheckCommand(dir: string): Promise<{ file: string; args: string[]; label: string } | null> {
   try {
     const pkg = JSON.parse(await fs.readFile(path.join(dir, "package.json"), "utf8"));
-    if (typeof pkg?.scripts?.typecheck === "string") return { file: "npm", args: ["run", "--silent", "typecheck"], label: "npm run typecheck" };
+    const key = typeScript(pkg?.scripts ?? {});
+    if (key) return { file: "npm", args: ["run", "--silent", key], label: `npm run ${key}` };
   } catch { /* no package.json */ }
   const tsc = path.join(dir, "node_modules", ".bin", "tsc");
   try { await fs.access(path.join(dir, "tsconfig.json")); await fs.access(tsc); return { file: tsc, args: ["--noEmit", "-p", "."], label: "tsc --noEmit" }; } catch { return null; }
 }
 /** The type check runs project-defined commands, so it gets what the tests get: the scrubbed environment (no keys or tokens) and the sandbox where there is one. */
+/** Test files under `dir` (not changed by the change) that mention one of the changed code files by module name. */
+export async function relatedTestFiles(dir: string, changes: Array<{ path: string }>, max = 25, py = false): Promise<string[]> {
+  const changed = new Set(changes.map((x) => x.path.replace(/\\/g, "/")));
+  const stems = [...new Set(changes.filter((x) => !isTestFile(x.path)).map((x) => path.basename(x.path).replace(/\.[^.]+$/, "")).filter((s) => s.length >= 4 && !/^(index|main|utils?|init|__init__|types?|config|common|helpers?)$/i.test(s)))];
+  // A short module name ("ask", "db") matches too much on its own: it counts only next to its folder, as a dotted or
+  // slashed path ("cli.ask", "cli/ask") or an import from it ("from openjarvis.cli import ask"). Measured: OpenJarvis,
+  // a fix to cli/ask.py found no related files, so the 24-minute suite timed out and read "0 passed, 1 failed".
+  const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const short = process.env.APEX_SHORT_STEMS === "0" ? [] : [...new Set(changes.filter((x) => !isTestFile(x.path)).map((x) => ({ dir: path.basename(path.dirname(x.path)), stem: path.basename(x.path).replace(/\.[^.]+$/, "") })).filter((x) => x.stem.length >= 2 && x.stem.length < 4 && x.dir.length >= 2 && x.dir !== "." && !/^(index|main|init|__init__)$/i.test(x.stem)).map((x) => `${esc(x.dir)}(?:[./]|\\s+import\\s+(?:[\\w, ]*,\\s*)?)${esc(x.stem)}`))];
+  if (!stems.length && !short.length) return [];
+  const re = new RegExp(`(?:^|[^A-Za-z0-9_])(?:${[...stems.map(esc), ...short].join("|")})(?:[^A-Za-z0-9_]|$)`);
+  const out: string[] = [];
+  const cap = Math.max(max, 200);
+  const walk = async (d: string, rel: string, depth: number): Promise<void> => {
+    if (depth > 6 || out.length >= cap) return;
+    for (const e of await fs.readdir(d, { withFileTypes: true }).catch(() => [])) {
+      if (out.length >= cap) return;
+      if (e.name.startsWith(".") || e.name === "node_modules" || isJunkPath([e.name])) continue;
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) await walk(path.join(d, e.name), r, depth + 1);
+      else if (isTestFile(r) && !changed.has(r) && (py ? /\.py$/ : /\.[cm]?[jt]sx?$/).test(r)) { const t = await fs.readFile(path.join(d, e.name), "utf8").catch(() => ""); if (re.test(t)) out.push(r); }
+    }
+  };
+  await walk(dir, "", 0);
+  // Closest first, so a smaller set keeps the most relevant files: a test file named after a changed module, then one in
+  // a tests/ tree (not examples or docs), then the rest in the order found.
+  const named = (r: string) => stems.some((s) => path.basename(r).toLowerCase().includes(s.toLowerCase()));
+  const rank = (r: string) => (named(r) ? 0 : 2) + (/(^|\/)(tests?|__tests__|spec)\//.test(r) ? 0 : 1);
+  return out.map((r, i) => ({ r, i })).sort((a, b) => rank(a.r) - rank(b.r) || a.i - b.i).slice(0, max).map((x) => x.r);
+}
+
 async function typecheckRun(tc: { file: string; args: string[] }, dir: string, timeoutSec: number, signal?: AbortSignal) {
   let { file, args } = tc;
   if (await testSandboxAvailable().catch(() => false)) ({ file, args } = inTestSandbox(testSandboxProfile({ writable: [dir] }), file, args));
@@ -331,6 +471,15 @@ export async function collectChange(o: { dir: string; base?: string; diffFile?: 
 }
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+/** The third-party package a test failure says is missing (Python's "No module named", Node's "Cannot find module/package"), top level only; never a relative path. */
+export function missingPackage(text: string): string | null {
+  const m = text.match(/No module named ['"]([\w.]+)['"]|Cannot find (?:module|package) ['"]([^'"./][^'"]*)['"]/);
+  if (!m) return null;
+  const n = m[1] ?? m[2]!;
+  return n.startsWith("@") ? n.split("/").slice(0, 2).join("/") : n.split(/[./]/)[0]!;
+}
+/** A fingerprint of the check writer's instructions, so a cache entry from an older writer is never reused. */
+export const WRITER = createHash("sha256").update(acceptancePrompt("", "tests/x", true, true, true) + acceptancePrompt("", "test/x.test.js", false, true, true)).digest("hex").slice(0, 16);
 
 /** A cheap fingerprint of an installed node_modules (path, size and modification time of up to 60,000 entries; tool caches left out). */
 export async function nodeModulesStamp(dir: string): Promise<string | null> {
@@ -532,8 +681,9 @@ export async function verify(o: VerifyOptions): Promise<VerifyReport> {
     const multi = units.length >= 2;
     const runner: TestRunner | null = multi ? units[0]!.runner : usePkg ? pkgRunner : rootRunner;
     const tdir = usePkg ? { orig: croot.orig, next: croot.next } : { orig: c.orig, next: c.next };
+    let scoped: string[] | null = null;
     const runSide = async (base: string, single: string) => {
-      if (!multi) return runTests(single, runner!.command, o.signal, Math.max(timeout, runner!.timeoutSec ?? 0));
+      if (!multi) return runTests(single, scoped ?? runner!.command, o.signal, Math.max(timeout, runner!.timeoutSec ?? 0));
       let passed = 0, failed = 0, exitCode = 0, output = "";
       for (const u of units) {
         const r = await runTests(path.join(base, u.rel), u.runner.command, o.signal, Math.max(timeout, u.runner.timeoutSec ?? 0));
@@ -544,7 +694,28 @@ export async function verify(o: VerifyOptions): Promise<VerifyReport> {
     if (runner) {
       report.tests.command = multi ? units.map((u) => `(cd ${u.rel} && ${u.runner.command.join(" ")})`).join("; ") : runner.command.join(" ");
       say(`tests: ${report.tests.command}`);
-      const after = await runSide(c.next, tdir.next);
+      let after = await runSide(c.next, tdir.next);
+      // A full suite that did not finish in time says nothing (measured: apprise's suite needs over 20 minutes, so every
+      // run read "0 passed, 1 failed" on old and new code alike). Then only the test files about the changed modules run.
+      const limit = Math.max(timeout, runner.timeoutSec ?? 0);
+      const narrowable = /^(?:node|npx|pytest|jest|vitest|mocha)$|python/.test(path.basename(runner.command[0] ?? "")) && !(runner.command[0] !== "node" && !/python/.test(runner.command[0] ?? "") && runner.command.some((a) => /^(?:run|test)$/.test(a)));
+      if (!multi && narrowable && (after as { seconds?: number }).seconds !== undefined && (after as { seconds: number }).seconds >= limit * 0.95 && process.env.APEX_SCOPE !== "0") {
+        // The narrowed run can time out too (measured: OpenJarvis, 25 related files took over 6 minutes, so old and new code
+        // both read "0 passed, 1 failed" and the baseline looked broken): then fewer, closer files, down to 3.
+        const timedOut = (r: unknown) => (r as { seconds?: number }).seconds !== undefined && (r as { seconds: number }).seconds >= limit * 0.95;
+        for (const n of process.env.APEX_SCOPE_SHRINK === "0" ? [25] : [25, 8, 3]) {
+        if (n < 25 && !timedOut(after)) break;
+        const files = await relatedTestFiles(tdir.next, c.changes, n, /python|pytest/.test(runner.command.join(" ")));
+        if (n < 25 && files.length >= (scoped ? scoped.length - runner.command.length : Infinity)) break;
+        if (files.length) {
+          if (n < 25) warnings.pop();
+          scoped = [...runner.command, ...files];
+          warnings.push(`the project's full test suite did not finish within ${limit}s, so only the ${files.length} test file${files.length === 1 ? "" : "s"} that mention${files.length === 1 ? "s" : ""} the changed code ran: ${files.slice(0, 4).join(", ")}${files.length > 4 ? ", ..." : ""}`);
+          report.tests.command = scoped.join(" ");
+          after = await runSide(c.next, tdir.next);
+        }
+        }
+      }
       const aOut = readTestOutput(after.output, after.exitCode !== 0);
       report.tests.after = { passed: after.passed, failed: after.failed };
       if (after.passed + after.failed === 0 && after.exitCode === 0) warnings.push(`the project's test command (${report.tests.command}) ran no tests, so only the checks written from the task say anything about this change`);
@@ -563,7 +734,8 @@ export async function verify(o: VerifyOptions): Promise<VerifyReport> {
         const codeTouched = c.changes.some((x) => !isTestFile(x.path) && /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|c|cc|cpp|h|hpp|rb|php|swift|vue|svelte)$/i.test(x.path));
         const baselineBroken0 = (b: { passed: number; failed: number }) => b.passed === 0 && b.failed > 0;
         const afterOutcomes = parseTestOutcomes(after.output);
-        const newFailing = seenBefore.size ? afterOutcomes.filter((t) => !t.ok && !t.skipped && !seenBefore.has(t.name)).map((t) => t.name) : [];
+        let flakyNew = 0;
+        let newFailing = seenBefore.size ? afterOutcomes.filter((t) => !t.ok && !t.skipped && !seenBefore.has(t.name)).map((t) => t.name) : [];
         const onlySubtests = (n: string) => {
           const lines = after.output.split("\n"), i = lines.findIndex((l) => /^\s*not ok \d+ - /.test(l) && l.replace(/^\s*not ok \d+ - /, "").trim() === n);
           if (i >= 0) return /subtests? failed|subtestsFailed/i.test(lines.slice(i, i + 8).join("\n"));
@@ -616,14 +788,24 @@ export async function verify(o: VerifyOptions): Promise<VerifyReport> {
         // direction: fewer tests after the change is evidence against it (measured: a wrong benchmark change stops the suite early).
         const nb = before.passed + before.failed, na = after.passed + after.failed;
         const unstable = nb > 0 && na > 0 && nb < na * 0.5 && process.env.APEX_UNSTABLE !== "0";
-        if (unstable && (fresh.length || after.failed - newFailing.length > before.failed)) {
-          warnings.push(`the project's tests ran ${nb} tests before the change and ${na} after, so the run before the change was cut short; ${fresh.length || after.failed - newFailing.length - before.failed} test failure${(fresh.length || after.failed - newFailing.length - before.failed) === 1 ? "" : "s"} after the change ${fresh.length ? `(${fresh.slice(0, 3).join("; ").slice(0, 200)}) ` : ""}not counted`);
+        if (unstable && (fresh.length || after.failed - newFailing.length - flakyNew > before.failed)) {
+          warnings.push(`the project's tests ran ${nb} tests before the change and ${na} after, so the run before the change was cut short; ${fresh.length || after.failed - newFailing.length - flakyNew - before.failed} test failure${(fresh.length || after.failed - newFailing.length - flakyNew - before.failed) === 1 ? "" : "s"} after the change ${fresh.length ? `(${fresh.slice(0, 3).join("; ").slice(0, 200)}) ` : ""}not counted`);
           fresh = [];
         }
         report.tests.newlyFailing = fresh;
         // The change's own new tests failing: usually the code is wrong (measured on the benchmark, tests only: 11 wrong
         // changes against 2 right ones whose new test was wrong). It blocks, said as what it is; a second look that
         // blames the new test makes it UNKNOWN.
+        // A test the change adds that fails once may be flaky too (measured: aiohttp, a new proxy test erroring at setup with
+        // "no running event loop" from a test plugin, passing on the next run): rerun, and only one that fails again counts.
+        if (newFailing.length && newFailing.length <= 5 && process.env.APEX_RERUN !== "0") {
+          const again = await runSide(c.next, tdir.next).catch(() => null);
+          if (again && again.passed + again.failed > 0) {
+            const still = failing(again.output, readTestOutput(again.output, again.exitCode !== 0).failedNames);
+            const flaky = newFailing.filter((n) => !still.has(n));
+            if (flaky.length) { warnings.push(`${flaky.length} test${flaky.length === 1 ? "" : "s"} the change adds failed once and passed on a rerun (flaky, not counted): ${flaky.slice(0, 3).join("; ").slice(0, 200)}`); flakyNew = flaky.length; newFailing = newFailing.filter((n) => still.has(n)); }
+          }
+        }
         if (newFailing.length && !(baselineBroken0(before))) {
           const n = newFailing.length, ev = trim(after.output.split("\n").filter((l) => /not ok|fail|error|assert|expected|actual/i.test(l)).slice(0, 14).join("\n"), 1500);
           let blame: "test" | "code" | "unknown" = "unknown", why = "";
@@ -640,15 +822,15 @@ export async function verify(o: VerifyOptions): Promise<VerifyReport> {
         // The original code's tests did not run (nothing passed, something failed: a missing build or dependency): then there is no baseline to call a failure new.
         const baselineBroken = before.passed === 0 && before.failed > 0;
         if (baselineBroken && !couldNotRun) warnings.push(`the project's tests could not run on the original code (0 passed, ${before.failed} failed), so a regression cannot be told from a failure that was already there; run the tests on a clean checkout to check`);
-        else if (!codeTouched && (fresh.length || after.failed - newFailing.length > before.failed)) {
+        else if (!codeTouched && (fresh.length || after.failed - newFailing.length - flakyNew > before.failed)) {
           // The change edits no code (only tests, docs or config): the project's existing tests cannot regress through it.
           // Measured on real agent pull requests: a tests-only change "broke" 482 old tests (a missing build output, flaky runs).
           warnings.push(`${fresh.length || after.failed - before.failed} existing test${(fresh.length || after.failed - before.failed) === 1 ? "" : "s"} failed after the change, but the change edits no code, so it is not counted (the environment or a flaky test is more likely): ${fresh.slice(0, 3).join("; ").slice(0, 200)}`);
         }
-        else if (fresh.length || (!unstable && after.failed - newFailing.length > before.failed) || couldNotRun) {
+        else if (fresh.length || (!unstable && after.failed - newFailing.length - flakyNew > before.failed) || couldNotRun) {
           reasons.push({
             kind: "regression",
-            summary: couldNotRun ? "the project's tests no longer run" : `${fresh.length || after.failed - newFailing.length - before.failed} test${(fresh.length || after.failed - newFailing.length - before.failed) === 1 ? "" : "s"} that passed before now fail${fresh.length ? `: ${fresh.slice(0, 3).join(", ")}` : ""}`,
+            summary: couldNotRun ? "the project's tests no longer run" : `${fresh.length || after.failed - newFailing.length - flakyNew - before.failed} test${(fresh.length || after.failed - newFailing.length - flakyNew - before.failed) === 1 ? "" : "s"} that passed before now fail${fresh.length ? `: ${fresh.slice(0, 3).join(", ")}` : ""}`,
             evidence: trim(after.output.split("\n").filter((l) => /not ok|fail|error|assert/i.test(l)).slice(0, 12).join("\n"), 1500),
             hint: "The change broke behaviour that worked before. Fix the change; do not edit the tests.",
           });
@@ -706,7 +888,14 @@ ${reg.evidence ?? ""}`, 1500), hint: "If that is right, update the test to the n
       if (!after || after.timedOut) warnings.push(`${tc.label} did not finish${after?.timedOut ? ` within ${timeout}s` : ""}, so type errors were not checked`);
       else if (after.exitCode !== 0 && (await baselineIntact())) {
         const before = await onOrig(typecheckRun(tc, c.orig, timeout, o.signal));
-        const lines = (r: { stdout: string; stderr: string }) => (r.stdout + r.stderr).split("\n").filter((l) => /error|TS\d{3,}/i.test(l));
+        // Error lines name files by the copy they ran in (…/before/…, …/after/…): compared without that, and without
+        // sandbox refusals (EPERM writing a tool cache), which are the environment, not the code.
+        const roots = [c.orig, c.next, croot.orig, croot.next].filter(Boolean).map((r) => r.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+        const unroot = (l: string) => l.replace(new RegExp(roots.join("|"), "g"), "").replace(/\/(?:before|after)\//g, "/").replace(/\x1b\[[0-9;]*m/g, "");
+        // An error inside an installed package's own typings (node_modules) is the installed versions, not this change
+        // (measured: qiankun, vite and rolldown typings clashing after an install, counted as 5 new errors of a fix).
+        const thirdParty = (l: string) => process.env.APEX_TC_DEPS !== "0" && /^\s*(?:\S+:typecheck: )?\S*node_modules\//.test(l.replace(/\x1b\[[0-9;]*m/g, ""));
+        const lines = (r: { stdout: string; stderr: string }) => typeErrorLines(r.stdout + r.stderr).filter((l) => !thirdParty(l)).map(unroot);
         const was = new Set(before ? lines(before).map((l) => l.replace(/\(\d+,\d+\)|:\d+:\d+/g, "")) : []);
         // "Cannot find module" in a file the change did not touch is a missing build step or generated code (measured:
         // a Prisma client that was never generated), not an error the change introduced.
@@ -716,7 +905,15 @@ ${reg.evidence ?? ""}`, 1500), hint: "If that is right, update the test to the n
         const onlySetup = lines(after).length > 0 && lines(after).every((l) => setupLine(l) || /Found \d+ error|exited \(\d+\)|command finished with error|run failed/i.test(l));
         // It passed on the original code and fails now: a regression, whatever words the tool printed.
         const passedBefore = !!before && !before.timedOut && before.exitCode === 0;
-        if (onlySetup && !fresh.length) warnings.push(`${tc.label} fails only on modules it cannot find in files the change did not touch (a missing build or code-generation step), so type errors were not judged`);
+        // Dozens of new errors, nearly all in files the change does not touch, from a small change: the two runs differ
+        // in their environment, not in code (measured on real bug fixes: 1,261 and 172 "new" errors from fixes of a few
+        // lines whose own tests pass). Also no usable run on the original code: nothing to compare with.
+        const touched = (l: string) => c.changes.some((x) => l.includes(x.path) || l.includes(path.posix.basename(x.path)));
+        const flood = fresh.length > 20 && fresh.filter((l) => !touched(l)).length > fresh.length * 0.8 && process.env.APEX_TC_FLOOD !== "0";
+        if (!before || before.timedOut) warnings.push(`${tc.label} fails on the new code but did not run to the end on the original code, so type errors were not judged`);
+        else if (flood) warnings.push(`${tc.label} reports ${fresh.length} errors after the change that it did not report before, nearly all in files the change does not touch; that is the environment (a build, cache or generated files), not this change, so they were not counted: ${trim(fresh.filter((l) => !touched(l)).slice(0, 2).join(" | "), 240)}`);
+        else if (!fresh.length && !lines(after).length && (after.stdout + after.stderr).split("\n").some(thirdParty)) warnings.push(`${tc.label} fails only inside installed packages' own typings (node_modules), which is the installed versions, not this change, so type errors were not judged`);
+        else if (onlySetup && !fresh.length) warnings.push(`${tc.label} fails only on modules it cannot find in files the change did not touch (a missing build or code-generation step), so type errors were not judged`);
         else if (fresh.length || passedBefore) reasons.push({ kind: "regression", summary: fresh.length ? `${tc.label} reports ${fresh.length} new error${fresh.length === 1 ? "" : "s"} the change introduced` : `${tc.label} passed before the change and fails now`, evidence: trim((fresh.length ? fresh.slice(0, 8).join("\n") : (after.stdout + after.stderr)), 1500), hint: "Fix the type or import errors; they would break the build even though the tests pass." });
       }
     }
@@ -725,10 +922,33 @@ ${reg.evidence ?? ""}`, 1500), hint: "If that is right, update the test to the n
     type Checker = { client: ModelClient; model: string; cacheSecret?: string };
     type ChecksRec = VerifyReport["checks"];
     // variant 1 is an independent second draft (experiment APEX_EXP_DRAFTS=2): other inputs than the first, its own cache entry.
+    // The original code around where a shared setup error was raised (relative to the original copy; never the change).
+    const raisedSource = async (out: string): Promise<string> => {
+      const parts: string[] = [];
+      for (const h of raisedIn(out, (f) => /apex[_-]task[_-]check/.test(f))) {
+        const m = /(?:^|\/)((?:src|lib|app|packages|tests?)\/.+|[^/]+\.(?:py|[cm]?[jt]sx?))$/.exec(h.file);
+        const own = [croot.orig, croot.next].map((r) => r.replace(/\\/g, "/") + "/").find((r) => h.file.startsWith(r));
+        const rel = own ? h.file.slice(own.length) : m ? m[1]! : "";
+        const text = rel ? await fs.readFile(path.join(croot.orig, rel), "utf8").catch(() => "") : "";
+        if (!text || looksSecret(rel)) continue;
+        const lines = text.split("\n"), from = Math.max(0, h.line - 60);
+        const shown = lines.slice(from, h.line + 20).join("\n");
+        // A constant the code there reads (the table of accepted names) is often defined further up the file: add it.
+        const consts = [...new Set(shown.match(/\b[A-Z][A-Z0-9_]{2,}\b/g) ?? [])].map((n) => {
+          const at = lines.findIndex((l, i) => (i < from || i >= h.line + 20) && new RegExp(`^(?:export\\s+)?(?:const\\s+|let\\s+)?${n}\\s*(?::[^=]+)?=`).test(l));
+          if (at < 0) return "";
+          let end = at; while (end < lines.length - 1 && end - at < 80 && !/^\S/.test(lines[end + 1] ?? "") === true) end++;
+          if (/^[\])}]/.test(lines[end + 1] ?? "")) end++;
+          return lines.slice(at, end + 1).join("\n");
+        }).filter(Boolean).join("\n\n");
+        parts.push(`The error is raised in ${rel} (line ${h.line}); its original code there, for the names it accepts:\n${shown.slice(0, 5000)}${consts ? `\n\nConstants it reads, from the same file:\n${consts.slice(0, 4000)}` : ""}`);
+      }
+      return parts.join("\n\n");
+    };
     const checkWith = async (ck: Checker, T: ChecksRec, push: (r: Reason) => void, variant = 0, avoid = ""): Promise<string> => {
       const fresh = (o.freshInputs === true) !== (variant === 1);
       let code = "";
-      let cr: TestRunner | null = pkgRel ? (pkgRunner ?? (await checksOnlyRunner(croot.next).catch(() => null))) : (rootRunner ?? (await checksOnlyRunner(c.next).catch(() => null)));
+      let cr: TestRunner | null = pkgRel ? (pkgRunner ?? (await checksOnlyRunner(croot.next, c.changes.map((x) => x.path)).catch(() => null))) : (rootRunner ?? (await checksOnlyRunner(c.next, c.changes.map((x) => x.path)).catch(() => null)));
       // A change with no code in it (docs, config, CI, data): nothing for checks to run against. Said as such, not as a
       // missing language (measured on real pull requests: more than half of the "no language" results were these).
       const codeChanged = changedSrc.some((p) => /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|c|cc|cpp|h|hpp|rb|php|swift|vue|svelte|sh|ps1|lua|sv|v)$/i.test(p));
@@ -743,10 +963,13 @@ ${reg.evidence ?? ""}`, 1500), hint: "If that is right, update the test to the n
         // The engine turns a failed model call into "no answer"; keep the checker's own error so the report can say why.
         let checkerError = "", draftWhy = "";
         const seen: ModelClient = { async *stream(req) { for await (const ev of ck.client.stream(req)) { if (ev.type === "error") checkerError = ev.message; yield ev; } } };
-        const key = sha(JSON.stringify([o.task, ck.model, o.standardCases === true, fresh, ...(variant ? [variant] : []), [...(await readTree(c.orig)).entries()].map(([p, t]) => [p, sha(t)])]));
+        // What a fresh set is told to avoid is part of the key too: a sharper hint must not reuse checks written without it.
+        // The check writer's own instructions are part of the key: after an upgrade that changes them, checks written by the
+        // older writer are not reused (measured: OpenJarvis, a coverage rule added to the writer never ran on a cached task).
+        const key = sha(JSON.stringify([WRITER, o.task, ck.model, o.standardCases === true, fresh, ...(variant ? [variant] : []), ...(avoid ? [sha(avoid)] : []), [...(await readTree(c.orig)).entries()].map(([p, t]) => [p, sha(t)])]));
         if (o.cache !== false) { draft = await readDraft(key, cr.command, ck.cacheSecret); if (draft) say("checks: reused from an earlier run on the same task and code"); }
         for (let i = 0; i < (o.attempts ?? 2) && !draft; i++) {
-          draft = await draftAcceptance({ hidden: looksSecret, gateway: seen, model: ck.model, root: croot.orig, task: o.task, testCommand: cr.command, ...(croot.hoist ? { hoist: croot.hoist } : {}), timeoutSec: timeout, signal: o.signal, standardCases: o.standardCases === true, freshInputs: fresh, filesOnly, ...(avoid ? { avoid } : {}), onFail: (w) => { draftWhy = w; } }).catch(() => null);
+          draft = await draftAcceptance({ hidden: looksSecret, gateway: seen, model: ck.model, root: croot.orig, task: o.task, testCommand: cr.command, ...(croot.hoist ? { hoist: croot.hoist, ...(pkgRel ? { pkg: pkgRel } : {}) } : {}), timeoutSec: timeout, signal: o.signal, standardCases: o.standardCases === true, freshInputs: fresh, filesOnly, ...(avoid ? { avoid } : {}), onFail: (w) => { draftWhy = w; } }).catch(() => null);
           if (!draft && /not installed|not on PATH/.test(draftWhy)) break;
           report.usage.modelCalls += draft?.calls ?? 1;
           if (draft && o.cache !== false) await writeDraft(key, draft, ck.cacheSecret);
@@ -757,12 +980,17 @@ ${reg.evidence ?? ""}`, 1500), hint: "If that is right, update the test to the n
           T.written = true;
           code = draft.code;
           T.failedOnOldCode = draft.original.failed > 0 || !!draft.original.loadError;
-          const spec = { path: draft.path, code: draft.code, run: draft.run, py: draft.py, ...(draft.framework ? { framework: draft.framework } : {}), ...(croot.hoist ? { hoist: croot.hoist } : {}) };
+          const spec = { path: draft.path, code: draft.code, run: draft.run, py: draft.py, ...(draft.framework ? { framework: draft.framework } : {}), ...(croot.hoist ? { hoist: croot.hoist, ...(pkgRel ? { pkg: pkgRel } : {}) } : {}) };
           let run = await runAcceptance(croot.next, spec, o.signal, timeout);
           // The checks could not even start on the new code (a test tool went missing): that is not a failing check.
           // A test tool gone, or nothing on the new code got past setup (no test collected, a module not found): not a failing check.
           const gone = run.loadError || run.passed === 0 ? (missingTool(`${run.loadError}\n${run.failures}\n${run.output ?? ""}`) ?? (!filesOnly ? setupOnly(`${run.failures}\n${run.output ?? ""}`) : null)) : null;
+          // Every check skipped itself (a module-level importorskip for a package not installed here): nothing ran, so
+          // nothing failed (measured: OpenJarvis, "could not import 'psutil'" read as one failing check; a correct fix blocked).
+          const skippedAll = run.passed === 0 ? allSkipped(`${run.failures}\n${run.output ?? ""}`) : null;
+          if (skippedAll && process.env.APEX_ALL_SKIPPED !== "0") { warnings.push(`every check written from the task skipped itself on the new code (${skippedAll}), so none ran; review the change by hand`); T.written = false; return code; }
           if (gone) { warnings.push(`the checks could not run on the new code: ${gone}`); T.written = false; return code; }
+          if (run.passed === 0 && unfinishedRun(`${run.output ?? ""}\n${run.failures}`)) { warnings.push("the checks written from the task started on the new code but never finished (no summary line), so their result is unknown; review the change by hand"); T.written = false; return code; }
           // A check that fails once and passes on a rerun is flaky: not evidence that the change is wrong, and not that it is
           // right either (a change that is wrong only some of the time looks exactly like this). Never READY on it: UNKNOWN.
           let flaky = 0;
@@ -776,13 +1004,91 @@ ${reg.evidence ?? ""}`, 1500), hint: "If that is right, update the test to the n
           T.failedChecks = parseTestOutcomes(run.output ?? "").filter((x) => !x.ok && !x.skipped && x.top !== false).slice(0, 8).map((x) => ({ name: x.name.replace(/^\[c\d+\]\s*/, "").replace(/^task:\s*/i, ""), ...(x.failure?.expected ? { expected: trim(String(x.failure.expected), 160) } : {}), ...(x.failure?.actual !== undefined ? { actual: trim(String(x.failure.actual), 160) } : {}), ...(x.failure?.message && !x.failure.expected ? { message: trim(x.failure.message.split("\n").find((l) => l.trim()) ?? "", 200) } : {}) }));
           T.failures = T.failedChecks.length
             ? T.failedChecks.map((x) => `check: ${x.name}${x.expected !== undefined ? `\n  expected: ${x.expected}\n  actual:   ${x.actual ?? "?"}` : `${x.message ? `\n  ${x.message}` : ""}${x.actual !== undefined ? `\n  actual:   ${x.actual}` : ""}`}`).join("\n")
-            : trim(run.failures || (run.loadError ?? ""), 2000);
+            : trim(stripToolNoise(run.failures || (run.loadError ?? "")), 2000);
+          // Checks that fail only because a third-party package is not installed (the same on the old code) say nothing
+          // about the change: they are set aside and the rest decide (measured: OpenJarvis, a check importing the web
+          // server, which needs fastapi, while the other 10 checks passed). Never a package of the project's own, and never one
+          // the task names: there its absence is the behaviour under test (measured: OpenJarvis, "fall back to the CLI when
+          // openjarvis-rust is missing"; the checks catching the unfixed tool were set aside and a broken copy read READY).
+          if (T.failed > 0 && process.env.APEX_MISSING_DEP !== "0") {
+            const modOf = (x: { failure?: { message?: string; actual?: unknown } }) => missingPackage(`${x.failure?.message ?? ""}\n${String(x.failure?.actual ?? "")}`);
+            const newFail = parseTestOutcomes(run.output ?? "").filter((x) => !x.ok && !x.skipped && x.top !== false);
+            const oldOut = parseTestOutcomes(draft.original.output ?? "");
+            const oldFail = new Map(oldOut.filter((x) => !x.ok && !x.skipped).map((x) => [x.name, modOf(x)]));
+            const mods = newFail.map(modOf);
+            const own = (m: string) => [m, `${m}.py`, `src/${m}`, `lib/${m}`, `packages/${m}`].some((q) => existsSync(path.join(croot.next, q)));
+            if (newFail.length && newFail.length >= T.failed && mods.every((m, k) => m && !own(m) && !taskNamesModule(o.task, m) && oldFail.get(newFail[k]!.name) === m)) {
+              const names = new Set(newFail.map((x) => x.name));
+              warnings.push(`${newFail.length} check${newFail.length === 1 ? "" : "s"} set aside: ${newFail.length === 1 ? "it needs" : "they need"} ${[...new Set(mods)].join(", ")}, which ${new Set(mods).size === 1 ? "is" : "are"} not installed here, on the old code and the new; the other checks decide`);
+              T.failed = 0; T.failedChecks = []; T.failures = "";
+              T.failedOnOldCode = [...oldFail.keys()].some((n) => !names.has(n)) || !!draft.original.loadError;
+              T.list = T.list?.filter((x) => !names.has(x.name));
+              if (run.passed === 0) { T.written = false; return code; }
+            }
+          }
           say(`checks: ${run.passed} passed, ${T.failed} failed (${T.failedOnOldCode ? "they fail on the old code, so they can tell the difference" : "they also pass on the old code"})`);
-          if (T.failed > 0) {
+          // Every failing check fails the same way on the old code, and no check the old code failed passes now: the checks
+          // cannot tell the old code from the new, so they say nothing about the change (measured: apprise, all 9 checks
+          // Skill_Seekers "network failure", metube "No video formats found": checks reaching the network inside the sandbox).
+          const sameOnBoth = (() => {
+            if (T.failed === 0 || !draft.original.output || process.env.APEX_SAME_FAIL === "0") return false;
+            const norm = (m?: string) => (m ?? "").split("\n").find((l) => l.trim())?.replace(/0x[0-9a-f]+|\d+(?:\.\d+)?/gi, "#").replace(/\s+/g, " ").trim().slice(0, 160) ?? "";
+            const oldFail = new Map(parseTestOutcomes(draft.original.output).filter((x) => !x.ok && !x.skipped).map((x) => [x.name, norm(x.failure?.message ?? String(x.failure?.actual ?? ""))]));
+            const neu = parseTestOutcomes(run.output ?? "");
+            const newFail = neu.filter((x) => !x.ok && !x.skipped && x.top !== false);
+            if (!newFail.length || newFail.length < T.failed) return false;
+            if (neu.some((x) => x.ok && oldFail.has(x.name))) return false;
+            // Only failures that come from the test run having no network (the sandbox): identical assertion failures on
+            // old and new code are what a change that fixed nothing looks like, and that stays NOT READY.
+            const net = /network|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|getaddrinfo|Name or service not known|Temporary failure in name resolution|nodename nor servname|ConnectionError|ConnectError|Failed to establish a new connection|Max retries exceeded|socket\.gaierror|fetch failed|No video formats found|Unable to download|timed out/i;
+            return newFail.every((x) => oldFail.has(x.name) && oldFail.get(x.name) === norm(x.failure?.message ?? String(x.failure?.actual ?? "")) && net.test(`${x.failure?.message ?? ""} ${String(x.failure?.actual ?? "")}`));
+          })();
+          if (sameOnBoth) {
+            push({ kind: "checks_suspect", summary: `${T.failed} check${T.failed === 1 ? "" : "s"} written from the task fail${T.failed === 1 ? "s" : ""} the same way on the old code and the new, and none that failed before passes now, so they need the network, which the test run does not have`, evidence: trim(T.failures, 1800), hint: "The checks likely depend on something the test run cannot provide (the network, a service, a setup step). Review the change by hand or pass --test with a command that runs." });
+          } else if (T.failed > 0) {
             let blame: "test" | "code" | "unknown" = "unknown", why = "";
-            if (o.secondLook !== false) {
+            // Every failing check compares numbers past 2^53 that differ only in the last bits a float can hold: the check
+            // asks for more precision than a JavaScript number has, so the check is wrong (measured: mathjs catalan).
+            if (process.env.APEX_FLOAT_ULP !== "0" && T.failedChecks?.length && T.failedChecks.every((x) => beyondFloat(x.expected, x.actual))) {
+              blame = "test"; why = "every failing check compares numbers beyond the precision of a float (past 2^53), where the last digits cannot be exact";
+            } else if (o.secondLook !== false) {
               const j = await judgeFailingChecks({ gateway: ck.client, model: ck.model, task: o.task, changes: c.changes.filter((x) => !looksSecret(x.path)).map((x) => ({ path: x.path, before: x.before, after: x.after ?? "" })), checksFile: draft.code, failureOutput: T.failures, passed: run.passed, failed: T.failed, signal: o.signal }).catch(() => null);
               if (j) { blame = j.verdict; why = j.reason; report.usage.modelCalls++; }
+            }
+            // Every check fails with one and the same message on the old code and on the new, and none passes on either: the
+            // checks never got past their own setup (measured: apexcharts, a chart type the check never registered; zigbee2mqtt,
+            // a helper that never found its entry). The message comes from the old code too, so it says nothing about the
+            // change: a fresh set is told to avoid it, and replaces the first only if it fails on the old code and passes on
+            // the new. Otherwise the first verdict stands.
+            const one = (m?: string) => (m ?? "").split("\n").find((l) => l.trim())?.replace(/0x[0-9a-f]+|\d+(?:\.\d+)?/gi, "#").replace(/\s+/g, " ").trim().slice(0, 200) ?? "";
+            // A failure with an expected value is keyed by what it got: checks that each expect their own value but all get one
+            // and the same thing never reached the behaviour (measured: apify-mcp-server, every check got one ZodError).
+            const failMsgs = (out?: string) => parseTestOutcomes(out ?? "").filter((x) => !x.ok && !x.skipped && x.top !== false).map((x) => one(x.failure?.expected !== undefined && x.failure?.actual !== undefined && process.env.APEX_UNIFORM_ACTUAL !== "0" ? `got: ${String(x.failure.actual)}` : x.failure?.message ?? String(x.failure?.actual ?? "")));
+            const nowMsgs = failMsgs(run.output), oldMsgs = failMsgs(draft.original.output);
+            const uniform = process.env.APEX_UNIFORM !== "0" && variant === 0 && blame !== "test" && run.passed === 0 && draft.original.passed === 0 && nowMsgs.length >= 3 && nowMsgs.length >= T.failed
+              && new Set(nowMsgs).size === 1 && !!nowMsgs[0] && oldMsgs.length > 0 && oldMsgs.every((m) => m === nowMsgs[0]);
+            if (uniform) {
+              const T2 = blank(ck.model), r2: Reason[] = [];
+              await checkWith(ck, T2, (r) => r2.push(r), 1, `every check failed with the same error on the original code, before reaching the behaviour in the task, so the checks' own setup is wrong: ${trim(nowMsgs[0]!, 400)}`);
+              if (T2.written && !r2.length && T2.failedOnOldCode && T2.failed === 0 && T2.passed > 0) {
+                warnings.push(`a first set of checks failed everywhere with one setup error (${trim(nowMsgs[0]!, 160)}); a fresh, independent set written from the task fails on the old code and passes on the new`);
+                Object.assign(T, T2);
+                return code;
+              }
+              // The one error is the check calling the project wrongly (a missing required argument, an unknown keyword, the
+              // wrong number of arguments): no missing behaviour raises that the same way on old and new code, so it never
+              // blocks (measured: OpenJarvis, every check built SkillManager() without its required bus; a correct fix blocked).
+              if (callShapeError(nowMsgs[0]!)) {
+                push({ kind: "checks_suspect", summary: "every check written from the task fails before reaching the behaviour, calling the project's code with the wrong arguments, on the old code and the new alike", evidence: trim(T.failures, 1800), hint: "The checks could not be set up, so they say nothing about the change; review it by hand." });
+                return code;
+              }
+            }
+            // Every failure is the check's own setup going wrong in one of these ways, mixed (wrong arguments, a registry entry
+            // the check added twice): none reached the behaviour, so they never block (measured: OpenJarvis, DSPy checks
+            // failing on a missing config argument and on "LearningRegistry already has an entry", a correct fix blocked).
+            if (blame !== "test" && variant === 0 && nowMsgs.length > 0 && nowMsgs.length >= T.failed && nowMsgs.every((m) => callShapeError(m) || duplicateEntryError(m) || (sandboxDenied(m) && !/permission|read-only|EACCES|EPERM/i.test(o.task)))) {
+              push({ kind: "checks_suspect", summary: "every failing check written from the task fails in its own setup (wrong arguments to the project's code, or registering a name twice), before reaching the behaviour", evidence: trim(T.failures, 1800), hint: "The checks could not be set up, so their failures say nothing about the change; review it by hand." });
+              return code;
             }
             // The second look blames the check: one fresh, independent set of checks, still written from the task and the
             // original code only, decides instead (measured on real pull requests: a quarter of the UNKNOWN results ended
@@ -791,7 +1097,10 @@ ${reg.evidence ?? ""}`, 1500), hint: "If that is right, update the test to the n
               const T2 = blank(ck.model), r2: Reason[] = [];
               // Only setup errors go to the fresh set (a module or file not found, the wrong folder, no tests collected):
               // never the second look's reasoning or the values seen on the new code, which come from the change.
-              await checkWith(ck, T2, (r) => r2.push(r), 1, setupErrors(T.failures));
+              // Plus any failure message the old code produced word for word too: it comes from the check's own setup,
+              // not from the change (measured: apexcharts, "chart type bar is not registered", which no setup pattern names).
+              const shared = sharedErrors(nowMsgs, oldMsgs);
+              await checkWith(ck, T2, (r) => r2.push(r), 1, [setupErrors(T.failures), shared && `every failing check failed with this same error on the original code too: ${shared}`, shared && process.env.APEX_RAISED_IN !== "0" ? await raisedSource(draft.original.output ?? "") : ""].filter(Boolean).join("\n"));
               if (T2.written && !r2.length && T2.failedOnOldCode && T2.failed === 0 && T2.passed > 0) {
                 warnings.push(`a first set of checks had a check the second look judged wrong (${trim(why, 200)}); a fresh, independent set written from the task fails on the old code and passes on the new`);
                 Object.assign(T, T2);

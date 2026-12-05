@@ -38,7 +38,7 @@ export interface Acceptance {
   /** Set when the project's own framework (Vitest or Jest) runs the checks instead of node:test or pytest. */
   framework?: Framework;
   /** The checks on the code as it was before the change. */
-  original: { passed: number; failed: number; loadError: string | null };
+  original: { passed: number; failed: number; loadError: string | null; /** The run's output, cut to 30k characters. */ output?: string };
   tokens: { input: number; output: number };
   calls: number;
 }
@@ -57,15 +57,17 @@ export function checkFilePath(files: string[], py: boolean, ts = false, rust = f
   const dirs = [...new Set(files.map((f) => /^(.*\/)?tests?\//.exec(f)?.[0]).filter((d): d is string => !!d && !skip.test(d)))].sort((a, b) => a.split("/").length - b.split("/").length || a.length - b.length);
   // No test/ folder: beside the project's existing test files (colocated *.test.ts / *.spec.ts, or a __tests__ folder),
   // so a runner that only looks under its configured roots (jest "roots", vitest "include") finds the check.
-  let testDir = dirs[0];
-  if (!testDir) {
-    const own = files.filter((f) => !skip.test(f) && (py ? /(^|\/)(test_[^/]+|[^/]+_test)\.py$/.test(f) : /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f)));
-    const byDir = new Map<string, number>();
-    for (const f of own) { const d = f.includes("/") ? f.slice(0, f.lastIndexOf("/") + 1) : ""; byDir.set(d, (byDir.get(d) ?? 0) + 1); }
-    testDir = [...byDir.entries()].sort((a, b) => b[1] - a[1] || a[0].split("/").length - b[0].split("/").length)[0]?.[0];
-  }
+  // The folder holding most of the project's own test files, and their naming (*.spec.* or *.test.*): a runner that
+  // only looks under its configured roots or names (jest "roots", vitest "include": test/**/*.spec.ts) finds the check.
+  // Measured on real bug fixes: faker collects only *.spec.ts; OpenWA's jest looks only under src/.
+  const own = files.filter((f) => !skip.test(f) && (py ? /(^|\/)(test_[^/]+|[^/]+_test)\.py$/.test(f) : /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f)));
+  const byDir = new Map<string, number>();
+  for (const f of own) { const d = f.includes("/") ? f.slice(0, f.lastIndexOf("/") + 1) : ""; byDir.set(d, (byDir.get(d) ?? 0) + 1); }
+  const most = [...byDir.entries()].sort((a, b) => b[1] - a[1] || a[0].split("/").length - b[0].split("/").length)[0];
+  let testDir = most && most[1] >= 3 && process.env.APEX_CHECK_DIR !== "0" ? most[0] : dirs[0] ?? most?.[0];
   testDir ??= py ? "tests/" : "test/";
-  return py ? `${testDir}test_apex_task_check.py` : `${testDir}apex-task-check.test.${ts ? "ts" : "js"}`;
+  const spec = !py && own.filter((f) => /\.spec\./.test(f)).length > own.filter((f) => /\.test\./.test(f)).length;
+  return py ? `${testDir}test_apex_task_check.py` : `${testDir}apex-task-check.${spec ? "spec" : "test"}.${ts ? "ts" : "js"}`;
 }
 
 /** File checks, for a change with no code in it: what the task says the files must contain, read with node:fs. */
@@ -81,9 +83,11 @@ export function acceptancePrompt(task: string, checkPath: string, py: boolean, s
   const testDir = path.posix.dirname(checkPath) + "/";
   return `<task>\n${task}\n</task>\n\nDo not solve the task. Write one new test file, ${checkPath}, with ${py ? "pytest (plain assert; import the project's modules the way its code is laid out, adding the project folder to sys.path from the test file's location when needed)" : framework === "vitest" ? "vitest (import { test, expect } from \"vitest\"; import the project's modules the way its existing tests do, without a file extension for TypeScript)" : framework === "go" ? `Go's testing package (package ${goPkg || "main"}, the same package as the code under test so it needs no import; func TestXxx(t *testing.T) with t.Errorf("got %v, want %v", got, want); only the standard library)` : framework === "cargo" ? `Rust's built-in test framework (an integration test: #[test] functions, assert_eq!; import the crate with \`use ${crate || "the_crate"}::...;\` and only its public items; no external crates)` : framework === "jest" ? "jest (use the global test and expect; import the project's modules the way its existing tests do)" : framework === "cc" ? (checkPath.endsWith(".c") ? "C" : "C++") + " (a program with int main(void): call check(\"what it tests\", condition) once per test, then return apex_done(); check and apex_done are already defined, do not define them. #include the project's headers by name; the check is compiled on its own and nothing else is linked, so for every function you call, #include the .c/.cpp source file that defines it, by its path from the project root (a header alone does not link). Only the standard library; no test framework)" : framework === "dotnet" ? "C# with the test framework the project's test project already uses (xunit, NUnit or MSTest): one public class ApexTaskCheck in its own namespace, one test method per test, using the project's real types" : "node:test and node:assert"}, that a correct change must pass. Import with paths relative to ${testDir}.\n` +
     "1. One test for each behaviour the task states (each rule, condition, value, order, format, error).\n" +
+    "   Where the behaviour must hold in more than one place (each engine, provider, backend, endpoint, command, or path such as streaming and non-streaming, sync and async, every model of a family the task lists), one test per place, each calling that place: a change fixed in only some of them must fail. Count every place the task names anywhere, its title included, also one named only in passing (in parentheses, after \"and\", \"also\" or \"as well as\", in a list of affected files or functions); first list them all in a comment at the top of the file, then test each one.\n" +
+    "   Where the task allows more than one outcome (\"return a 4xx error, or default the missing value to []\"; \"either X or Y is fine\"), a test must accept every allowed outcome; never pick one of them.\n" +
     "2. One test for each edge case those rules decide: empty or missing input, boundaries, invalid values, repeated or mixed cases, exact output format where the task states it.\n" +
     "3. One or two tests that pin nearby behaviour that works today and that the task does not change.\n" +
-    "Test only what the task states; never a rule it does not state, and never the opposite of one it states. Prefer assertions that need no guessed exact value (an order between two items, a property every item has, a shape, a count, \"does not throw\"); use exact values only where the task or the code fixes them. Use the project's real function and file names. Call the code; never assert on the source text of a code file (a regex over .ts/.js/.py/.go source rejects correct code written another way)." +
+    "Test only what the task states; never a rule it does not state, and never the opposite of one it states. Prefer assertions that need no guessed exact value (an order between two items, a property every item has, a shape, a count, \"does not throw\"); use exact values only where the task or the code fixes them. Use the project's real function and file names. Test through the behaviour the task describes, by the names a caller uses; never require a private name (a leading underscore, or one the module does not export) to exist, match or be called, unless the task names it as the thing to change: a correct change may reach the same behaviour another way. Read a value where it lives (an attribute, a field, a call argument by name) and compare that; never search the printed text (repr, str, toString, JSON of a whole call) of an object for it: many objects do not print every field they hold. Never catch an exception inside a test to turn it into a False or a failed assertion: let it surface, so an error in the test's own setup is told apart from wrong behaviour; where the task says something must not raise, call it plainly. Build each of the project's objects and call each of its commands the way the project's own code or tests already do: read the constructor or command definition, pass every argument it requires, and copy an existing call site or fixture where one exists; never guess a constructor's arguments, a command or option name, or an accepted key or name (a registry, an allow-list, an enum) the task does not give: pick one the original code already accepts. Read an object's fields only by the names its class, dataclass or type defines in the original code; never probe a list of guessed field names. Compare file paths only after resolving both sides (realpath, Path.resolve(), fs.realpathSync): a temporary folder is often reached through a symbolic link (/var and /private/var on macOS), so the same file prints two ways. Check the result the task asks for, never one way of reaching it: a fix the task suggests, or one of several that would work (caching a session or releasing it after each use; never sending a value or retrying without it when it is rejected), is not required, so assert what every correct fix gives (no session is left open; the call succeeds against a fake that rejects the value). Write files only inside a temporary folder: where the code reads or writes under the home folder or a config folder, point it at a temporary folder first (set HOME, or the project's own setting or environment variable for that folder): the home folder is read-only while checks run. Never check that a test file exists, was added, or holds some test: the project's own tests are not what is being verified, even where the task mentions them. Call the code; never assert on the source text of a code file (a regex over .ts/.js/.py/.go source rejects correct code written another way)." +
     CHECKS_INPUTS + SELF_EXCLUSION_HINT + (standardCases ? STANDARD_CASES_HINT : "") + (freshInputs ? FRESH_INPUTS_HINT : "");
 }
 
@@ -96,12 +100,28 @@ async function ask(gw: ProofGateway, model: string, root: string, messages: Mode
 }
 
 /** Runs the checks on a copy of `root` as it is now. The project folder itself is never touched. */
-export async function runAcceptance(root: string, a: Pick<Acceptance, "path" | "code" | "run" | "py"> & { framework?: Framework; /** A monorepo's root node_modules, for a package copied on its own: linked one level up so hoisted dependencies resolve. */ hoist?: string }, signal?: AbortSignal, timeoutSec = 120): Promise<AcceptanceRun> {
+export async function runAcceptance(root: string, a: Pick<Acceptance, "path" | "code" | "run" | "py"> & { framework?: Framework; /** A monorepo's root node_modules, for a package copied on its own: linked one level up so hoisted dependencies resolve. */ hoist?: string; /** That package's folder in the repository: the whole repository is copied and the checks run inside it. */ pkg?: string }, signal?: AbortSignal, timeoutSec = 120): Promise<AcceptanceRun> {
   const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "apex-proof-"));
   try {
-    const dir = path.join(scratch, "p");
-    await copyProject(root, dir);
-    if (a.hoist && fsSync.existsSync(a.hoist)) await fs.symlink(a.hoist, path.join(scratch, "node_modules"), "dir").catch(() => undefined);
+    let dir = path.join(scratch, "p");
+    if (a.hoist && a.pkg && process.env.APEX_MONO_COPY !== "0") {
+      // A workspace package: copy the whole repository and run inside the package, so what it reaches by ../ (a shared
+      // tsconfig.base.json, a root jest or vitest config) is there (measured: foam, "../../tsconfig.base.json not found",
+      // no checks). node_modules is never copied: the real ones are linked at the root and at every folder down to the package.
+      const rel = a.pkg.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+      const repo = path.resolve(root, ...rel.split("/").map(() => ".."));
+      const real = path.dirname(a.hoist);
+      await copyProject(repo, path.join(scratch, "p"));
+      dir = path.join(scratch, "p", rel);
+      const segs = ["", ...rel.split("/").map((_, k, all) => all.slice(0, k + 1).join("/"))];
+      for (const sg of segs) {
+        const from = path.join(real, sg, "node_modules");
+        if (fsSync.existsSync(from)) await fs.symlink(from, path.join(scratch, "p", sg, "node_modules"), "dir").catch(() => undefined);
+      }
+    } else {
+      await copyProject(root, dir);
+      if (a.hoist && fsSync.existsSync(a.hoist)) await fs.symlink(a.hoist, path.join(scratch, "node_modules"), "dir").catch(() => undefined);
+    }
     await fs.mkdir(path.dirname(path.join(dir, a.path)), { recursive: true });
     await fs.writeFile(path.join(dir, a.path), a.framework === "cc" ? CC_HARNESS + a.code : a.framework ? a.code : selfExcludingChecks(a.code, a.py));
     // `npx --no-install vitest` looks only in the package's own node_modules/.bin; in a monorepo the tool is often
@@ -162,6 +182,7 @@ export async function draftAcceptance(o: { gateway: ProofGateway; model: string;
   /** Files the AI may not see (ignore rules, secret files): left out of the prompt. */ hidden?: (rel: string) => boolean;
   workspace?: Workspace; taskPack?: TaskPackProvider; engine?: EngineOptions;
   /** A monorepo's root node_modules when `root` is one workspace package (see runAcceptance). */ hoist?: string;
+  /** That package's folder relative to the repository root (see runAcceptance). */ pkg?: string;
   /** Told why no checks came back (the file never loaded, the test tool is missing, the answer held no tests). */ onFail?: (why: string) => void;
   /** Why an earlier set of checks for this task could not be used (its load error, or a second look's reason): told to the checker so the new set avoids it. Never the change itself. */ avoid?: string;
   /** File checks: the change edits no code (docs, config, CI, data), so the checks read the project's files with node:fs and assert what the task says they must contain. */ filesOnly?: boolean }): Promise<Acceptance | null> {
@@ -202,15 +223,15 @@ export async function draftAcceptance(o: { gateway: ProofGateway; model: string;
     const text = await ask(o.gateway, o.model, o.root, prompt, o.signal, tokens).catch(() => "");
     if (!text.trim()) return fail("the checker gave no answer");
     const next = checkCode(text);
-    const tests = (next.match(cmd.py ? /^\s*def test_/gm : fw === "cargo" ? /#\[test\]/g : fw === "go" ? /^func Test\w+\(/gm : fw === "cc" ? /\bcheck\s*\(\s*"/g : fw === "dotnet" ? /\[(?:Fact|Theory|Test|TestCase|TestMethod)\b/g : /(?:^|[^\w.])(?:test|it|t)\s*\(\s*["'`]/gm) ?? []).length;
+    const tests = countTests(next, cmd.py, fw ?? undefined);
     if (!next || !tests || (!cmd.py && !(fw === "cargo" ? /#\[test\]/.test(next) : fw === "go" ? /^func Test\w+\(/m.test(next) : fw === "cc" ? /\bcheck\s*\(/.test(next) : fw === "dotnet" ? /\[(?:Fact|Theory|Test|TestCase|TestMethod)\b/.test(next) : fw ? /\b(?:test|it)\(/.test(next) : /node:test/.test(next)))) { if (attempt === 0) { code = next; run = { passed: 0, failed: 0, loadError: "no tests in the answer", failures: "" }; continue; } return fail("the checker's answer held no tests"); }
     code = next.endsWith("\n") ? next : next + "\n";
-    run = await runAcceptance(o.root, { path: checkPath, code, run: cmd.run, py: cmd.py, ...(fw ? { framework: fw } : {}), ...(o.hoist ? { hoist: o.hoist } : {}) }, o.signal, o.timeoutSec);
+    run = await runAcceptance(o.root, { path: checkPath, code, run: cmd.run, py: cmd.py, ...(fw ? { framework: fw } : {}), ...(o.hoist ? { hoist: o.hoist, ...(o.pkg ? { pkg: o.pkg } : {}) } : {}) }, o.signal, o.timeoutSec);
     // The project's pytest settings name plugins that are not installed here (addopts = --benchmark-disable, -n auto):
     // run the check file without the project's addopts.
     if (cmd.py && !cmd.run.includes("addopts=") && /unrecognized arguments|no such option|error: argument/.test(`${run.loadError ?? ""}\n${run.failures}\n${run.output ?? ""}`)) {
       cmd.run = [...cmd.run.slice(0, -1), "-o", "addopts=", cmd.run[cmd.run.length - 1]!];
-      run = await runAcceptance(o.root, { path: checkPath, code, run: cmd.run, py: cmd.py, ...(o.hoist ? { hoist: o.hoist } : {}) }, o.signal, o.timeoutSec);
+      run = await runAcceptance(o.root, { path: checkPath, code, run: cmd.run, py: cmd.py, ...(o.hoist ? { hoist: o.hoist, ...(o.pkg ? { pkg: o.pkg } : {}) } : {}) }, o.signal, o.timeoutSec);
     }
     // The test tool itself is missing (dependencies not installed): no rewrite of the file can fix that, and a run
     // that never started is not a check failing on the old code.
@@ -225,7 +246,7 @@ export async function draftAcceptance(o: { gateway: ProofGateway; model: string;
   }
   if (!run || !code) return fail("no usable check file");
   if (run.loadError && !expected(run.loadError)) return fail(`the check file did not load on the project: ${run.loadError.split("\n")[0]!.slice(0, 200)}`);
-  return { path: checkPath, code, run: cmd.run, py: cmd.py, ...(fw ? { framework: fw } : {}), original: { passed: run.passed, failed: run.failed, loadError: run.loadError }, tokens, calls };
+  return { path: checkPath, code, run: cmd.run, py: cmd.py, ...(fw ? { framework: fw } : {}), original: { passed: run.passed, failed: run.failed, loadError: run.loadError, output: (run.output ?? "").slice(-30000) }, tokens, calls };
 }
 
 /**
@@ -235,8 +256,18 @@ export async function draftAcceptance(o: { gateway: ProofGateway; model: string;
 export function setupOnly(out: string): string | null {
   const t = out.replace(/\x1b\[[0-9;]*m/g, "");
   if (/^\s*1\.\.0\s*$/m.test(t) && !/^\s*(?:not )?ok \d+ /m.test(t)) return "no test ran (nothing was collected from the check file)";
+  // The runner never found the check file (measured: webpack-bundle-analyzer, Jest's "No tests found" on the new copy,
+  // counted as a failing check): nothing was checked, so it is setup, not a failure.
+  const none = /No tests found, exiting with code|No test files found|no tests ran\b|collected 0 items/i.exec(t);
+  if (none && !/^\s*(?:not )?ok \d+ |✓|✗|×|\bPASS\b|\bFAIL\b.*›/m.test(t)) return `no test ran (${none[0]})`;
   if (/AssertionError|expected:|actual:|Expected:|Received:|assert(?:Equal|_eq|ion)|got .* want/i.test(t)) return null;
   const m = /Cannot find (?:module|package)[^\n]*|ERR_MODULE_NOT_FOUND[^\n]*|ENOENT[^\n]*|no such file or directory[^\n]*|go\.mod file not found[^\n]*|SyntaxError[^\n]*|Unexpected token[^\n]*|ModuleNotFoundError[^\n]*|ImportError[^\n]*/.exec(t);
   return m ? m[0].trim().slice(0, 240) : null;
 }
 
+
+/** How many tests a check file holds, by its framework. Python counts async tests too (measured: aiohttp, LangBot, whose
+ *  checks were all \`async def test_\` and read as "no tests"). */
+export function countTests(code: string, py: boolean, fw?: string): number {
+  return (code.match(py ? /^\s*(?:async\s+)?def test_/gm : fw === "cargo" ? /#\[test\]/g : fw === "go" ? /^func Test\w+\(/gm : fw === "cc" ? /\bcheck\s*\(\s*"/g : fw === "dotnet" ? /\[(?:Fact|Theory|Test|TestCase|TestMethod)\b/g : /(?:^|[^\w.])(?:test|it|t)\s*\(\s*["'`]/gm) ?? []).length;
+}

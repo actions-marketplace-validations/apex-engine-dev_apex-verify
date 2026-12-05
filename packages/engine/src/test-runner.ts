@@ -1,6 +1,6 @@
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { inWindowsSandbox, winSandboxSpec, WIN_PREFIX } from "./sandbox-windows.js";
-import { constants as fsConstants, existsSync, mkdirSync, promises as fs, realpathSync } from "node:fs";
+import { constants as fsConstants, existsSync, lstatSync, mkdirSync, promises as fs, readdirSync, realpathSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -51,6 +51,25 @@ async function canRun(cmd: string, args: string[]): Promise<boolean> {
  * `native` says the project's own tests run with that same runner (node:test or pytest), so its test files can be
  * run one by one this way too; false for jest, vitest or mocha behind `npm test`.
  */
+/** Folders a cache folder's direct entries link to, outside the home folder (moved caches); never a private folder. */
+export function linkedCaches(roots: string[], home: string): string[] {
+  const out = new Set<string>();
+  for (const r of roots) {
+    let names: string[] = [];
+    try { names = readdirSync(r); } catch { continue; }
+    for (const n of names) {
+      const p = path.join(r, n);
+      try {
+        if (!lstatSync(p).isSymbolicLink()) continue;
+        const t = realpathSync(p);
+        if (!statSync(t).isDirectory() || t === "/" || (home && (t === home || t.startsWith(home + path.sep)))) continue;
+        out.add(t);
+      } catch { /* a broken link */ }
+    }
+  }
+  return [...out];
+}
+
 export function checkCommand(testCommand: string[], file: string): { run: string[]; py: boolean; native: boolean } | null {
   const joined = testCommand.join(" ");
   if (/\bpytest\b/.test(joined)) {
@@ -289,7 +308,7 @@ export async function detectTestRunner(root: string, override?: string): Promise
     // a bare `python3` can be another Python without pytest (measured: run_tests said "0 passed, 1 failed").
     if (py === "python3" || py === "python") py = (await whichOnPath(process.platform === "win32" ? "python.exe" : py)) ?? py;
     // A lone test.py / tests.py at the root is not collected by pytest's default patterns: name it.
-    return { kind: "pytest", command: [py, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", ...(rootTestPy && !(await findFile(root, (name) => /^(test_.*|.*_test)\.py$/.test(name))) ? [rootTestPy] : [])], timeoutSec: 180 };
+    return { kind: "pytest", command: [py, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--continue-on-collection-errors", ...(rootTestPy && !(await findFile(root, (name) => /^(test_.*|.*_test)\.py$/.test(name))) ? [rootTestPy] : [])], timeoutSec: 180 };
   }
   if (await exists(path.join(root, "go.mod"))) return { kind: "go", command: ["go", "test", "-count=1", "-v", "./..."], timeoutSec: 240 };
   if (await exists(path.join(root, "Cargo.toml"))) return { kind: "cargo", command: ["cargo", "test"], timeoutSec: 300 };
@@ -361,15 +380,19 @@ export function readTestOutput(output: string, errored: boolean): { passed: numb
  * For a project with no tests: a runner for the checks Apex writes from the request. JavaScript runs them with
  * node:test; Python with pytest when it is installed for the project's Python. Null for anything else.
  */
-export async function checksOnlyRunner(root: string): Promise<TestRunner | null> {
+export async function checksOnlyRunner(root: string, changed: string[] = []): Promise<TestRunner | null> {
   const names = async (dir: string) => fs.readdir(dir).catch(() => [] as string[]);
   const top = await names(root);
   const src = await names(path.join(root, "src"));
-  if (top.includes("package.json") || [...top, ...src].some((n) => /\.(m?js|cjs)$/.test(n))) return { kind: "node", command: ["node", "--test"], timeoutSec: 60 };
-  if (top.some((n) => n === "pyproject.toml" || n === "requirements.txt" || n === "setup.py" || /\.py$/.test(n)) || src.some((n) => /\.py$/.test(n))) {
+  // The changed code is all Python: Python checks, even when the repository also has a package.json for its tooling
+  // (measured: semantica, a Python CLI fix checked with node --test from outside; no check could pass on either side).
+  const code = changed.filter((f) => /\.(?:py|[cm]?[jt]sx?)$/.test(f));
+  const pyOnly = code.length > 0 && code.every((f) => f.endsWith(".py"));
+  if (!pyOnly && (top.includes("package.json") || [...top, ...src].some((n) => /\.(m?js|cjs)$/.test(n)))) return { kind: "node", command: ["node", "--test"], timeoutSec: 60 };
+  if (pyOnly || top.some((n) => n === "pyproject.toml" || n === "requirements.txt" || n === "setup.py" || /\.py$/.test(n)) || src.some((n) => /\.py$/.test(n))) {
     let py = process.platform === "win32" ? "python" : "python3";
     for (const v of [".venv/bin/python", "venv/bin/python", ".venv/Scripts/python.exe", "venv/Scripts/python.exe"].map((p) => path.join(root, p))) if (await exists(v)) { py = v; break; }
-    if (await canRun(py, ["-m", "pytest", "--version"])) return { kind: "pytest", command: [py, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider"], timeoutSec: 120 };
+    if (await canRun(py, ["-m", "pytest", "--version"])) return { kind: "pytest", command: [py, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--continue-on-collection-errors"], timeoutSec: 120 };
   }
   // C/C++ and .NET: the checks are their own program or test class (see frameworkCheckCommand); compiling takes longer.
   if (await dotnetTestProject(root)) return { kind: "dotnet", command: ["dotnet", "test"], timeoutSec: 300 };
@@ -472,6 +495,9 @@ export function testSandboxProfile(o: { writable: string[]; readable?: string[];
     path.join(path.dirname(real(os.tmpdir())), "C"),
     ...[env.GOCACHE, env.GOMODCACHE, env.UV_CACHE_DIR, env.XDG_CACHE_HOME, env.npm_config_cache].filter((v): v is string => Boolean(v && path.isAbsolute(v))),
   ].filter((p) => existsSync(p)).map(real);
+  // A cache folder moved to another disk and linked back (~/Library/Caches/go-build -> /Volumes/x/go-build) is written
+  // through its target: allow those targets too, but only outside the home folder, so a link can never open a private folder.
+  caches.push(...linkedCaches(caches, h));
   for (const dir of inHome(".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker", ".config/gcloud", ".config/gh", ".config/op", ".claude", ".codex", ".gemini", ".cursor", ".config/github-copilot", ".config/anthropic", ".openai", "Library/Keychains", "Library/Cookies", "Library/Application Support", "Library/Mail", "Library/Messages", "Library/Safari")) lines.push(`(deny file-read* (subpath ${q(dir)}))`);
   for (const file of inHome(".netrc", ".npmrc", ".pypirc", ".git-credentials", ".yarnrc.yml", ".cargo/credentials", ".cargo/credentials.toml", ".pgpass", ".vault-token", ".zsh_history", ".bash_history", ".python_history", ".node_repl_history")) lines.push(`(deny file-read* (literal ${q(file)}))`);
   // Dotfiles directly in the home folder (shell profiles with exported tokens, tool configs, histories) are not readable,
