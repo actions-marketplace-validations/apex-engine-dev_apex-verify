@@ -181,6 +181,19 @@ test("a change that breaks the type check is NOT READY even though the tests pas
   assert.ok(r.reasons.some((x) => x.kind === "regression" && /typecheck/.test(x.summary)), JSON.stringify(r.reasons));
 });
 
+test("a type check already broken all over before the change: new errors of a kind it reported many times are not a regression", async () => {
+  const d = repo();
+  const pkg = JSON.parse(fs.readFileSync(path.join(d, "package.json"), "utf8")); pkg.scripts.typecheck = "node check-types.mjs"; fs.writeFileSync(path.join(d, "package.json"), JSON.stringify(pkg));
+  fs.writeFileSync(path.join(d, "check-types.mjs"), 'import fs from "node:fs"; for (let i = 0; i < 150; i++) console.error(`old/t${i}.test.ts:1:1 - error TS2593: Cannot find name \'describe\'.`); if (fs.existsSync("src/types.d.ts")) console.error("src/types.d.ts:3:1 - error TS2593: Cannot find name \'it\'."); if (fs.readFileSync("src/slug.js", "utf8").includes("BAD")) console.error("src/slug.js:1:1 - error TS2322: Type \'string\' is not assignable to type \'number\'."); process.exit(1);\n');
+  execFileSync("git", ["-C", d, "add", "-A"]); execFileSync("git", ["-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "typecheck"]);
+  write(d, "src/types.d.ts", "it('x', () => {});\n");
+  let r = await verify({ dir: d, task: TASK, checker: null });
+  assert.ok(!r.reasons.some((x) => x.kind === "regression"), JSON.stringify(r.reasons));
+  write(d, "src/slug.js", "// BAD\nexport function slugify(s) { return String(s).toLowerCase().trim(); }\n");
+  r = await verify({ dir: d, task: TASK, checker: null });
+  assert.ok(r.reasons.some((x) => x.kind === "regression" && /typecheck/.test(x.summary)), JSON.stringify(r.reasons));
+});
+
 test("without a checker a clean change is UNKNOWN, never a silent pass", async () => {
   const d = repo();
   write(d, "src/slug.js", "export function slugify(s) { return String(s).toLowerCase().trim(); }\n");
@@ -1024,4 +1037,58 @@ test("a load error the original run had, at its own copy's path, is not a collap
   const { suiteCollapsed } = await import("./verify.js");
   const before = { passed: 40, output: '40 passed\n  File "/tmp/apex-Ab12Cd/before/pkg/x.py", line 3\nSyntaxError: invalid syntax in /tmp/apex-Ab12Cd/before/pkg/x.py' };
   assert.ok(!suiteCollapsed(before, { passed: 0, failed: 1, output: "SyntaxError: invalid syntax in /tmp/apex-Ab12Cd/after/pkg/x.py" }));
+});
+
+test("files git ignores that the project generates are in the original code too, but secrets and caches are not", async () => {
+  const d = repo();
+  write(d, ".gitignore", "src/_build_info.py\n.env\n__pycache__/\n");
+  execFileSync("git", ["-C", d, "add", ".gitignore"]); execFileSync("git", ["-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ignore"]);
+  write(d, "src/_build_info.py", "VERSION = '1'\n");
+  write(d, ".env", "TOKEN=secret\n");
+  fs.mkdirSync(path.join(d, "src/__pycache__")); write(d, "src/__pycache__/x.pyc", "junk");
+  write(d, "src/slug.js", "export const x = 2;\n");
+  const { collectChange } = await import("./verify.js");
+  const c = await collectChange({ dir: d });
+  try {
+    assert.ok(fs.existsSync(path.join(c.orig, "src/_build_info.py")), "the generated file reaches the original copy");
+    assert.ok(!fs.existsSync(path.join(c.orig, ".env")), "a dot file stays out");
+    assert.ok(!fs.existsSync(path.join(c.orig, "src/__pycache__/x.pyc")), "caches stay out");
+    assert.ok(c.changes.every((x) => x.path !== "src/_build_info.py"), "the generated file is not part of the change");
+  } finally { await c.cleanup(); }
+});
+
+test("a local service the tests start that cannot be reached is setup, not behaviour", async () => {
+  const { serviceUnreachable } = await import("./verify.js");
+  assert.ok(serviceUnreachable("RuntimeError: Timed out while attempting to connect to ephemeral Prefect API server."));
+  assert.ok(serviceUnreachable("Error: connect ECONNREFUSED 127.0.0.1:5432"));
+  assert.ok(!serviceUnreachable("AssertionError: expected 'Completed' got 'Pending'"));
+});
+
+test("the check file uses the extension the project's own tests use, so a runner that collects only those finds it", async () => {
+  const { checkFilePath } = await import("apex-verify-engine");
+  const cjs = ["a.test.cjs", "b.test.cjs", "c.test.cjs", "tsconfig.json"];
+  assert.equal(checkFilePath(cjs, false, true), "apex-task-check.test.cjs");
+  assert.equal(checkFilePath(["src/a.test.ts", "src/b.test.ts", "src/c.test.ts"], false, true), "src/apex-task-check.test.ts");
+  assert.equal(checkFilePath(["test/a.test.js"], false, true), "test/apex-task-check.test.ts");
+});
+
+test("a document under a specs/ or tests/ folder is not a test file", async () => {
+  const { isTestFile } = await import("./cheats.js");
+  assert.equal(isTestFile("docs/src/content/docs/specs/safe-outputs-specification.md"), false);
+  assert.equal(isTestFile("tests/README.md"), false);
+  assert.equal(isTestFile("specs/parser.spec.ts"), true);
+  assert.equal(isTestFile("tests/test_x.py"), true);
+});
+
+test("in a Python repository of several packages, related tests come only from the changed package", async () => {
+  const { relatedTestFiles } = await import("./verify.js");
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "apex-pymulti-"));
+  const put = (f: string, c: string) => { fs.mkdirSync(path.dirname(path.join(d, f)), { recursive: true }); fs.writeFileSync(path.join(d, f), c); };
+  put("pyproject.toml", "[project]\nname='core'\n");
+  put("src/core/services.py", "def drain_all(): pass\n");
+  put("tests/test_services.py", "from core.services import drain_all\n");
+  put("integrations/aws/pyproject.toml", "[project]\nname='aws'\n");
+  put("integrations/aws/tests/test_aws.py", "from core.services import drain_all\n");
+  const files = await relatedTestFiles(d, [{ path: "src/core/services.py" }], 25, true);
+  assert.deepEqual(files, ["tests/test_services.py"]);
 });

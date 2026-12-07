@@ -84,6 +84,8 @@ test("a write refused under the home folder moves sandboxed runs to a temporary 
   const { homeWriteDenied, tempHomeEnv } = await import("./surgical.js");
   assert.ok(homeWriteDenied("PermissionError: [Errno 13] Permission denied: '/Users/u/Library/Application Support/crewai'", "/Users/u"));
   assert.ok(homeWriteDenied("Error: EACCES: permission denied, mkdir '/home/u/.config/app'", "/home/u"));
+  assert.ok(homeWriteDenied("Failed to initialize plugins: Failed to create the Prefect home directory at /Users/u/.prefect", "/Users/u"));
+  assert.ok(!homeWriteDenied("Failed to create the cache at /tmp/x/.cache", "/Users/u"));
   assert.ok(!homeWriteDenied("PermissionError: [Errno 13] Permission denied: '/tmp/x'", "/Users/u"));
   assert.ok(!homeWriteDenied("AssertionError: expected 1", "/Users/u"));
   const env = tempHomeEnv({ HOME: "/Users/u", PATH: "/bin", GOPATH: "/opt/go" }, "/tmp/h");
@@ -131,4 +133,14 @@ test("a copy run with the real project's venv imports the copy's code for every 
     assert.deepEqual(editableInCopy(copy), [path.join(path.resolve(copy), "python")]);
     assert.equal(pythonPathFor(copy).PYTHONPATH!.split(path.delimiter)[0], path.join(path.resolve(copy), "python"));
   } finally { copyOf.delete(path.resolve(copy)); }
+});
+
+test("a run with a virtual environment's Python has that environment's programs on PATH", async () => {
+  const { venvActivation } = await import("./surgical.js");
+  const p = await import("node:path");
+  const env = venvActivation("/w/proj/.venv/bin/python");
+  assert.equal(env.VIRTUAL_ENV, "/w/proj/.venv");
+  assert.ok(env.PATH!.startsWith(p.join("/w/proj/.venv", "bin") + p.delimiter));
+  assert.deepEqual(venvActivation("python3"), {});
+  assert.deepEqual(venvActivation("/usr/bin/python3"), {});
 });

@@ -284,3 +284,39 @@ test("a project that configures pytest is detected even when its test files are 
   await fs.writeFile(path.join(root, "pyproject.toml"), '[project]\nname = "x"\n\n[tool.pytest.ini_options]\npython_files = "tests/*.py"\n');
   assert.equal((await detectTestRunner(root))?.kind, "pytest");
 });
+
+test("pytest's captured log lines are not read as failing checks", () => {
+  const out = [
+    "------------------------------ Captured log call -------------------------------",
+    "ERROR    SemPy:_log.py:393 {'func': 'pkg.f', 'total_seconds': 0.0002}",
+    "=========================== short test summary info ============================",
+    "FAILED tests/test_apex_task_check.py::test_skips_missing - Exception: not found",
+    "ERROR tests/test_broken.py - ImportError: no module",
+    "PASSED tests/test_apex_task_check.py::test_keeps_others",
+  ].join("\n");
+  const names = parseTestOutcomes(out).map((o) => `${o.name}:${o.ok}`);
+  assert.deepEqual(names, ["tests/test_apex_task_check.py::test_skips_missing:false", "tests/test_broken.py:false", "tests/test_apex_task_check.py::test_keeps_others:true"]);
+});
+
+test("a Go module at the root is a Go project even when a subfolder holds node:test files", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "apex-gojs-"));
+  await fs.writeFile(path.join(root, "go.mod"), "module example.com/x\n\ngo 1.22\n");
+  await fs.mkdir(path.join(root, "actions", "js"), { recursive: true });
+  await fs.writeFile(path.join(root, "actions", "js", "a.test.cjs"), "const test = require('node:test');\n");
+  await fs.writeFile(path.join(root, "actions", "js", "b.test.js"), "import test from 'node:test';\n");
+  assert.equal((await detectTestRunner(root))?.kind, "go");
+});
+
+test("a long check run keeps its summary at the end, where each check's result is read from", async () => {
+  const { headTail } = await import("./proof-gate.js");
+  const long = "header\n" + "traceback line\n".repeat(10_000) + "ERROR test_apex_task_check.py::test_a - RuntimeError: Timed out while attempting to connect\n";
+  const kept = headTail(long, 60_000);
+  assert.ok(kept.length <= 60_100);
+  assert.deepEqual(parseTestOutcomes(kept).map((o) => o.name), ["test_apex_task_check.py::test_a"]);
+  assert.ok(kept.startsWith("header"));
+});
+
+test("the checker is told to fake a network client in the form the code calls it", async () => {
+  const { acceptancePrompt } = await import("./proof-gate.js");
+  assert.match(acceptancePrompt("t", "c.test.js", false), /axios\(url\), is not replaced by faking its \.get method/);
+});

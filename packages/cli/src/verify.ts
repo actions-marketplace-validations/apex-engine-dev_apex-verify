@@ -17,6 +17,11 @@ export function taskRemovesTests(task: string): boolean {
 }
 
 /** The lines of a check run that say it could not set up (a module or file not found, outside a Go module, nothing collected): safe to tell a checker that must not see the change. */
+/** A local service the project starts for its tests could not be reached (Prefect's ephemeral API server timing out in
+ *  the sandbox): the environment, not the change, unless the task is about connecting. */
+export function serviceUnreachable(msg: string): boolean {
+  return /Timed out while attempting to connect|ECONNREFUSED|Connection refused|could not connect to (?:the )?(?:server|database|API)/i.test(msg);
+}
 export function setupErrors(out: string): string {
   const re = /Cannot find module|ERR_MODULE_NOT_FOUND|ModuleNotFoundError|No module named|ImportError|ENOENT|no such file|go\.mod file not found|cannot find package|is not defined|Cannot use import statement|require is not defined|^1\.\.0$|no tests ran|collected 0 items|Unexpected network attempts|SocketBlockedError|A test tried to use socket/i;
   return [...new Set(out.split("\n").filter((l) => re.test(l)).map((l) => l.trim().replace(/\/(?:private\/)?(?:var|tmp)\/[^\s'"]+\/(?:p|n|o)\//g, "")))].slice(0, 8).join("\n").slice(0, 1200);
@@ -342,6 +347,20 @@ export async function relatedTestFiles(dir: string, changes: Array<{ path: strin
     }
   };
   await walk(dir, "", 0);
+  // In a Python repository of several packages (each with its own pyproject.toml or setup.py), only the test files of
+  // the packages the change is in: another package's tests need that package installed, and one that cannot import
+  // fails the whole run (measured: Prefect, a fix in src/prefect picked tests from src/integrations/prefect-aws/...,
+  // and the run read "0 passed, 1 failed" before and after).
+  if (py && process.env.APEX_SAME_PACKAGE !== "0") {
+    const pkgOf = (rel: string): string => {
+      let d = path.posix.dirname(rel);
+      while (d !== "." && d !== "") { if (existsSync(path.join(dir, d, "pyproject.toml")) || existsSync(path.join(dir, d, "setup.py"))) return d; d = path.posix.dirname(d); }
+      return "";
+    };
+    const mine = new Set(changes.filter((x) => !isTestFile(x.path)).map((x) => pkgOf(x.path.replace(/\\/g, "/"))));
+    const kept = out.filter((r) => mine.has(pkgOf(r)));
+    if (mine.size && kept.length) out.splice(0, out.length, ...kept);
+  }
   // Closest first, so a smaller set keeps the most relevant files: a test file named after a changed module, then one in
   // a tests/ tree (not examples or docs), then the rest in the order found.
   const named = (r: string) => stems.some((s) => path.basename(r).toLowerCase().includes(s.toLowerCase()));
@@ -482,6 +501,19 @@ export async function collectChange(o: { dir: string; base?: string; diffFile?: 
         // base's code first, never the real (changed) folder an editable install points at (review: a broken change
         // whose base copy imported the real folder failed before and after alike, so its regression was hidden).
         copyOf.set(path.resolve(origRoot), path.resolve(top));
+        // Files git ignores but the project needs to load (Prefect writes prefect/_build_info.py at install time) are
+        // in the working copy, so the base gets them too, or its code cannot import and "before" cannot run. They are
+        // never part of the change; dependency, cache and environment folders stay out, and big files are skipped.
+        try {
+          const ign = git(top, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", ...(sub ? [sub] : [])]).split("\0").filter(Boolean);
+          let copied = 0;
+          for (const f of ign) {
+            if (copied >= 2000 || isJunkPath(f.split("/")) || f.split("/").some((d) => d.startsWith(".") && d !== ".")) continue;
+            const from = path.join(top, f), to = path.join(origRoot, f);
+            try { const st = await fs.lstat(from); if (!st.isFile() || st.size > 1024 * 1024 || existsSync(to)) continue; } catch { continue; }
+            await fs.mkdir(path.dirname(to), { recursive: true }); await fs.copyFile(from, to); copied++;
+          }
+        } catch { /* nothing ignored */ }
       }
       // The same dependencies as the working copy gets (copyProject links them): without them the baseline test run cannot start.
       try { if (existsSync(path.join(o.dir, "node_modules")) && !existsSync(path.join(orig, "node_modules"))) await fs.symlink(path.join(o.dir, "node_modules"), path.join(orig, "node_modules"), "dir"); } catch { /* none */ }
@@ -955,7 +987,14 @@ ${reg.evidence ?? ""}`, 1500), hint: "If that is right, update the test to the n
         // a Prisma client that was never generated), not an error the change introduced.
         const changedNames = c.changes.map((x) => path.posix.basename(x.path));
         const setupLine = (l: string) => /TS2307|Cannot find module/i.test(l) && !changedNames.some((n) => l.includes(n));
-        const fresh = lines(after).filter((l) => !was.has(l.replace(/\(\d+,\d+\)|:\d+:\d+/g, "")) && !setupLine(l) && !/^\s*(?:\S+:typecheck: )?(?:ERROR|Found \d+ error|ERR_PNPM|\s*ELIFECYCLE)/.test(l.replace(/\x1b\[[0-9;]*m/g, "")));
+        // A check that was already broken all over before the change (hundreds of errors): a new error of a kind it already
+        // reported many times is that same setup (measured: a root tsc that ignores per-package path aliases and test types,
+        // ~2,000 errors before, flagging a fix's new test file for the same "Cannot find name 'describe'").
+        const kind = (l: string) => { const m = /(TS\d+):?\s*(.*)/.exec(l); return m ? m[1] + " " + m[2].replace(/'[^']*'|"[^"]*"/g, "?") : ""; };
+        const kinds = new Map<string, number>();
+        if (was.size >= 100 && process.env.APEX_TC_KINDS !== "0") for (const l of was) { const k = kind(l); if (k) kinds.set(k, (kinds.get(k) ?? 0) + 1); }
+        const knownKind = (l: string) => (kinds.get(kind(l)) ?? 0) >= 10;
+        const fresh = lines(after).filter((l) => !was.has(l.replace(/\(\d+,\d+\)|:\d+:\d+/g, "")) && !setupLine(l) && !knownKind(l) && !/^\s*(?:\S+:typecheck: )?(?:ERROR|Found \d+ error|ERR_PNPM|\s*ELIFECYCLE)/.test(l.replace(/\x1b\[[0-9;]*m/g, "")));
         const onlySetup = lines(after).length > 0 && lines(after).every((l) => setupLine(l) || /Found \d+ error|exited \(\d+\)|command finished with error|run failed/i.test(l));
         // It passed on the original code and fails now: a regression, whatever words the tool printed.
         const passedBefore = !!before && !before.timedOut && before.exitCode === 0;
@@ -1140,7 +1179,7 @@ ${reg.evidence ?? ""}`, 1500), hint: "If that is right, update the test to the n
             // Every failure is the check's own setup going wrong in one of these ways, mixed (wrong arguments, a registry entry
             // the check added twice): none reached the behaviour, so they never block (measured: OpenJarvis, DSPy checks
             // failing on a missing config argument and on "LearningRegistry already has an entry", a correct fix blocked).
-            if (blame !== "test" && variant === 0 && nowMsgs.length > 0 && nowMsgs.length >= T.failed && nowMsgs.every((m) => callShapeError(m) || duplicateEntryError(m) || (sandboxDenied(m) && !/permission|read-only|EACCES|EPERM/i.test(o.task)) || (networkDenied(m) && !/offline|socket|(?:block|guard|disabl)\w* (?:the )?network|network (?:access|guard)/i.test(o.task)))) {
+            if (blame !== "test" && variant === 0 && nowMsgs.length > 0 && nowMsgs.length >= T.failed && nowMsgs.every((m) => callShapeError(m) || duplicateEntryError(m) || (sandboxDenied(m) && !/permission|read-only|EACCES|EPERM/i.test(o.task)) || (networkDenied(m) && !/offline|socket|(?:block|guard|disabl)\w* (?:the )?network|network (?:access|guard)/i.test(o.task)) || (serviceUnreachable(m) && !/connect|timeout|timed out|refused|retry|unreachable/i.test(o.task)))) {
               push({ kind: "checks_suspect", summary: "every failing check written from the task fails in its own setup (wrong arguments to the project's code, or registering a name twice), before reaching the behaviour", evidence: trim(T.failures, 1800), hint: "The checks could not be set up, so their failures say nothing about the change; review it by hand." });
               return code;
             }
