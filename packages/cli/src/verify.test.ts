@@ -977,3 +977,51 @@ test("a sandbox refusing a write is told apart from behaviour", async () => {
   assert.ok(sandboxDenied("Error: EACCES: permission denied, mkdir '/home/u/.cache/app'"));
   assert.ok(!sandboxDenied("AssertionError: expected 2 got 1"));
 });
+
+test("the project's network guard refusing a check's connection is told apart from behaviour", async () => {
+  const { networkDenied, setupErrors } = await import("./verify.js");
+  assert.ok(networkDenied("Failed: Unexpected network attempts:"));
+  assert.ok(networkDenied("pytest_socket.SocketBlockedError: A test tried to use socket.socket."));
+  assert.ok(!networkDenied("AssertionError: expected proxy 'socks5://127.0.0.1:1080' passed verbatim to --proxy"));
+  assert.match(setupErrors("check: t::x\n  Failed: Unexpected network attempts:\n"), /Unexpected network attempts/);
+});
+
+test("a project suite that stops loading after the change is told apart from a failure that was already there", async () => {
+  const { suiteCollapsed } = await import("./verify.js");
+  const before = { passed: 1695, output: "1695 passing\n1 failing\n  1) connection: MongoServerSelectionError" };
+  assert.ok(suiteCollapsed(before, { passed: 0, failed: 1, output: "/p/lib/document.js:812\n  }\n  ^\nSyntaxError: Unexpected token '}'\n" }));
+  assert.ok(suiteCollapsed(before, { passed: 0, failed: 1, output: "Error: Cannot find module './helpers/document/toObjectRecursive'" }));
+  // The same load error on the original code: nothing the change did.
+  assert.ok(!suiteCollapsed({ passed: 10, output: "SyntaxError: Unexpected token '}'" }, { passed: 0, failed: 1, output: "SyntaxError: Unexpected token '}'" }));
+  // Tests still pass after: an ordinary failure, judged by name.
+  assert.ok(!suiteCollapsed(before, { passed: 3, failed: 1, output: "SyntaxError: Unexpected token '}'" }));
+  // No load error: not a collapse.
+  assert.ok(!suiteCollapsed(before, { passed: 0, failed: 1, output: "AssertionError: expected 1 to equal 2" }));
+});
+
+test("pytest clashing at a monorepo's root is told apart from failing tests", async () => {
+  const { rootClash } = await import("./verify.js");
+  assert.ok(rootClash("ValueError: Plugin already registered under a different name: /p/lib/cli/tests/conftest.py=<module 'tests.conftest'"));
+  assert.ok(rootClash("_pytest.pathlib.ImportPathMismatchError: ('tests.conftest', '/p/a/tests/conftest.py', ...)"));
+  assert.ok(!rootClash("FAILED tests/test_x.py::test_y - AssertionError"));
+});
+
+test("in a Python monorepo the checks go to the root, and a clash runs the changed packages' test folders", async () => {
+  const { checkFilePath } = await import("apex-verify-engine");
+  const mono = ["pyproject.toml", "lib/core/pyproject.toml", "lib/core/tests/test_a.py", "lib/tools/pyproject.toml", "lib/tools/tests/test_b.py"];
+  assert.equal(checkFilePath(mono, true), "test_apex_task_check.py");
+  assert.equal(checkFilePath(["pyproject.toml", "tests/test_a.py"], true), "tests/test_apex_task_check.py");
+  const { packageTestDirs } = await import("./verify.js");
+  const fsp = await import("node:fs/promises"), os = await import("node:os"), path = await import("node:path");
+  const d = await fsp.mkdtemp(path.join(os.tmpdir(), "apex-ptd-"));
+  for (const p of ["lib/tools/src/tools", "lib/tools/tests", "lib/core/tests"]) await fsp.mkdir(path.join(d, p), { recursive: true });
+  await fsp.writeFile(path.join(d, "lib/tools/pyproject.toml"), "");
+  await fsp.writeFile(path.join(d, "lib/core/pyproject.toml"), "");
+  assert.deepEqual(packageTestDirs(d, ["lib/tools/src/tools/db2.py"]), ["lib/tools/tests"]);
+});
+
+test("a load error the original run had, at its own copy's path, is not a collapse", async () => {
+  const { suiteCollapsed } = await import("./verify.js");
+  const before = { passed: 40, output: '40 passed\n  File "/tmp/apex-Ab12Cd/before/pkg/x.py", line 3\nSyntaxError: invalid syntax in /tmp/apex-Ab12Cd/before/pkg/x.py' };
+  assert.ok(!suiteCollapsed(before, { passed: 0, failed: 1, output: "SyntaxError: invalid syntax in /tmp/apex-Ab12Cd/after/pkg/x.py" }));
+});

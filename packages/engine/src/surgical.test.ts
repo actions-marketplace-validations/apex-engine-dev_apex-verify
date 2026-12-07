@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { requestOnly } from "./index.js";
 
@@ -77,4 +78,57 @@ test("node:test spec reporter output gives test names, outcomes and the reasons 
   assert.match(String(r[3]!.failure?.message), /1 !== 2/);
   assert.equal(r[3]!.failure?.expected, "2");
   assert.equal(r[3]!.failure?.actual, "1");
+});
+
+test("a write refused under the home folder moves sandboxed runs to a temporary home", async () => {
+  const { homeWriteDenied, tempHomeEnv } = await import("./surgical.js");
+  assert.ok(homeWriteDenied("PermissionError: [Errno 13] Permission denied: '/Users/u/Library/Application Support/crewai'", "/Users/u"));
+  assert.ok(homeWriteDenied("Error: EACCES: permission denied, mkdir '/home/u/.config/app'", "/home/u"));
+  assert.ok(!homeWriteDenied("PermissionError: [Errno 13] Permission denied: '/tmp/x'", "/Users/u"));
+  assert.ok(!homeWriteDenied("AssertionError: expected 1", "/Users/u"));
+  const env = tempHomeEnv({ HOME: "/Users/u", PATH: "/bin", GOPATH: "/opt/go" }, "/tmp/h");
+  assert.equal(env.HOME, "/tmp/h");
+  assert.equal(env.GOPATH, "/opt/go");
+  assert.equal(env.PATH, "/bin");
+});
+
+test("a monorepo's nested packages come first on PYTHONPATH, so the copy's code is imported", async () => {
+  const { pythonPathFor } = await import("./surgical.js");
+  const d = await (await import("node:fs/promises")).mkdtemp(path.join(os.tmpdir(), "apex-pp-"));
+  const fsp = await import("node:fs/promises");
+  await fsp.writeFile(path.join(d, "pyproject.toml"), "[project]\nname='root'\n");
+  await fsp.mkdir(path.join(d, "lib", "core", "src"), { recursive: true });
+  await fsp.writeFile(path.join(d, "lib", "core", "pyproject.toml"), "[project]\nname='core'\n");
+  const pp = pythonPathFor(d).PYTHONPATH!.split(path.delimiter);
+  assert.ok(pp.includes(path.join(d, "lib", "core", "src")));
+  assert.ok(pp.indexOf(d) < pp.indexOf(path.join(d, "lib", "core", "src")));
+});
+
+test("a scratch copy finds the real project's virtual environment", async () => {
+  const { copyOf, originOf } = await import("./test-runner.js");
+  const { default: path } = await import("node:path");
+  const copy = path.resolve("/tmp/apex-x/next"), real = path.resolve("/Users/u/proj");
+  copyOf.set(copy, real);
+  assert.equal(originOf(copy), real);
+  assert.equal(originOf(path.join(copy, "pkg")), path.join(real, "pkg"));
+  assert.equal(originOf("/elsewhere"), path.resolve("/elsewhere"));
+  copyOf.delete(copy);
+});
+
+test("a copy run with the real project's venv imports the copy's code for every editable install", async () => {
+  const fsp = await import("node:fs/promises");
+  const { copyOf } = await import("./test-runner.js");
+  const { editableInCopy, pythonPathFor } = await import("./surgical.js");
+  const real = await fsp.mkdtemp(path.join(os.tmpdir(), "apex-real-")), copy = await fsp.mkdtemp(path.join(os.tmpdir(), "apex-copy-"));
+  const site = path.join(real, ".venv", "lib", "python3.12", "site-packages");
+  await fsp.mkdir(site, { recursive: true });
+  await fsp.mkdir(path.join(real, "python", "mypkg"), { recursive: true });
+  await fsp.mkdir(path.join(copy, "python", "mypkg"), { recursive: true });
+  await fsp.writeFile(path.join(site, "_editable_impl_mypkg.pth"), path.join(real, "python") + "\n");
+  await fsp.writeFile(path.join(site, "__editable___other_0_finder.py"), `MAPPING = {'mypkg': '${path.join(real, "python", "mypkg")}'}\n`);
+  copyOf.set(path.resolve(copy), path.resolve(real));
+  try {
+    assert.deepEqual(editableInCopy(copy), [path.join(path.resolve(copy), "python")]);
+    assert.equal(pythonPathFor(copy).PYTHONPATH!.split(path.delimiter)[0], path.join(path.resolve(copy), "python"));
+  } finally { copyOf.delete(path.resolve(copy)); }
 });

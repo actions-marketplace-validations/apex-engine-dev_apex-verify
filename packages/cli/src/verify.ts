@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { acceptancePrompt, isJunkPath, testSandboxAvailable, testSandboxProfile, inTestSandbox, runEnv, checkCommand, frameworkCheckCommand, checksOnlyRunner, copyProject, parseTestOutcomes, runCommand, detectTestRunner, draftAcceptance, judgeFailingChecks, setupOnly, readTestOutput, runAcceptance, runTests, missingTool, type ModelClient, type TestRunner } from "apex-verify-engine";
+import { acceptancePrompt, copyOf, isJunkPath, testSandboxAvailable, testSandboxProfile, inTestSandbox, runEnv, checkCommand, frameworkCheckCommand, checksOnlyRunner, copyProject, parseTestOutcomes, runCommand, detectTestRunner, draftAcceptance, judgeFailingChecks, setupOnly, readTestOutput, runAcceptance, runTests, missingTool, type ModelClient, type TestRunner } from "apex-verify-engine";
 import { assertSafeDiff } from "./safe-diff.js";
 import { looksSecret, redactingClient } from "./redact.js";
 import { readRegularFile, stateDir, writePrivateFile } from "./state.js";
@@ -18,7 +18,7 @@ export function taskRemovesTests(task: string): boolean {
 
 /** The lines of a check run that say it could not set up (a module or file not found, outside a Go module, nothing collected): safe to tell a checker that must not see the change. */
 export function setupErrors(out: string): string {
-  const re = /Cannot find module|ERR_MODULE_NOT_FOUND|ModuleNotFoundError|No module named|ImportError|ENOENT|no such file|go\.mod file not found|cannot find package|is not defined|Cannot use import statement|require is not defined|^1\.\.0$|no tests ran|collected 0 items/i;
+  const re = /Cannot find module|ERR_MODULE_NOT_FOUND|ModuleNotFoundError|No module named|ImportError|ENOENT|no such file|go\.mod file not found|cannot find package|is not defined|Cannot use import statement|require is not defined|^1\.\.0$|no tests ran|collected 0 items|Unexpected network attempts|SocketBlockedError|A test tried to use socket/i;
   return [...new Set(out.split("\n").filter((l) => re.test(l)).map((l) => l.trim().replace(/\/(?:private\/)?(?:var|tmp)\/[^\s'"]+\/(?:p|n|o)\//g, "")))].slice(0, 8).join("\n").slice(0, 1200);
 }
 
@@ -70,6 +70,45 @@ export function unfinishedRun(out: string): boolean {
  *  not behaviour (measured: OpenJarvis, every check stopped on PermissionError for ~/.openjarvis; a correct fix blocked). */
 export function sandboxDenied(msg: string): boolean {
   return process.env.APEX_SANDBOX_DENIED !== "0" && /PermissionError|EACCES|EPERM|Operation not permitted|Read-only file system/i.test(msg);
+}
+
+/** A failure that is the project's own test guard refusing a network connection the check opened (pytest-socket, a
+ *  conftest that fails on any socket), not behaviour (measured: last30days, five checks stopped on "Unexpected network
+ *  attempts" before reaching the yt-dlp command they test; a correct fix blocked). */
+export function networkDenied(msg: string): boolean {
+  return process.env.APEX_NETWORK_DENIED !== "0" && /Unexpected network attempts|SocketBlockedError|A test tried to use socket|Network access (?:is )?(?:disabled|blocked|not allowed)/i.test(msg);
+}
+
+/** The project's suite stopped loading after the change: tests passed before, none after, and the run after names a load
+ *  error (syntax, a missing module or import) the run before did not. */
+export function suiteCollapsed(before: { passed: number; output: string }, after: { passed: number; failed: number; output: string }): boolean {
+  if (process.env.APEX_COLLAPSE === "0" || before.passed < 5 || after.passed > 0 || after.failed === 0) return false;
+  const re = /SyntaxError|IndentationError|TabError|Cannot find module|ERR_MODULE_NOT_FOUND|ModuleNotFoundError|ImportError|ReferenceError: \w+ is not defined|NameError: name '\w+' is not defined/;
+  // Without colours, and without the scratch folder's name: the run before and the run after are in different copies
+  // (…/apex-XXXXXX/before/x.py and …/after/x.py), so an error that was already there would otherwise read as new.
+  const strip = (t: string) => t.replace(/\x1b\[[0-9;]*m/g, "").replace(/[^\s'"(]*\/apex-[A-Za-z0-9]{6}\/(?:before|after)\//g, "");
+  const line = strip(after.output).split("\n").find((l) => re.test(l))?.trim();
+  return !!line && !strip(before.output).includes(line);
+}
+
+/** The tests/ folder of each package (the nearest folder with a pyproject.toml, setup.py or package.json) that holds a
+ *  changed file, relative to `root`. */
+export function packageTestDirs(root: string, changed: string[]): string[] {
+  const out = new Set<string>();
+  for (const f of changed) {
+    for (let d = path.posix.dirname(f.replace(/\\/g, "/")); d && d !== "."; d = path.posix.dirname(d)) {
+      if (!["pyproject.toml", "setup.py", "package.json"].some((m) => existsSync(path.join(root, d, m)))) continue;
+      for (const t of ["tests", "test"]) if (existsSync(path.join(root, d, t))) { out.add(`${d}/${t}`); break; }
+      break;
+    }
+  }
+  return [...out].slice(0, 4);
+}
+
+/** pytest stopped before collecting, on test setups that clash when run from the project root (two packages' conftest.py
+ *  or same-named test modules): the project runs its packages' tests apart. */
+export function rootClash(out: string): boolean {
+  return process.env.APEX_ROOT_CLASH !== "0" && /Plugin already registered under a different name|ImportPathMismatchError|import file mismatch/.test(out);
 }
 
 /** Whether the task names a package (its top-level name, with - and _ alike): then its absence is what is under test. */
@@ -439,6 +478,10 @@ export async function collectChange(o: { dir: string; base?: string; diffFile?: 
         const env = { ...process.env, GIT_INDEX_FILE: path.join(scratch, "index") };
         execFileSync("git", ["-C", top, "read-tree", ...(sub ? [`--prefix=${sub}/`, `${base}:${sub}`] : [base])], { env, stdio: "pipe" });
         execFileSync("git", ["-C", top, "checkout-index", "-a", "-f", `--prefix=${origRoot.replace(/\\/g, "/")}/`], { env, stdio: "pipe", maxBuffer: 1024 * 1024 * 1024 });
+        // The base, written from git, stands for the real project too: its runs use the project's .venv and import the
+        // base's code first, never the real (changed) folder an editable install points at (review: a broken change
+        // whose base copy imported the real folder failed before and after alike, so its regression was hidden).
+        copyOf.set(path.resolve(origRoot), path.resolve(top));
       }
       // The same dependencies as the working copy gets (copyProject links them): without them the baseline test run cannot start.
       try { if (existsSync(path.join(o.dir, "node_modules")) && !existsSync(path.join(orig, "node_modules"))) await fs.symlink(path.join(o.dir, "node_modules"), path.join(orig, "node_modules"), "dir"); } catch { /* none */ }
@@ -699,18 +742,25 @@ export async function verify(o: VerifyOptions): Promise<VerifyReport> {
       // run read "0 passed, 1 failed" on old and new code alike). Then only the test files about the changed modules run.
       const limit = Math.max(timeout, runner.timeoutSec ?? 0);
       const narrowable = /^(?:node|npx|pytest|jest|vitest|mocha)$|python/.test(path.basename(runner.command[0] ?? "")) && !(runner.command[0] !== "node" && !/python/.test(runner.command[0] ?? "") && runner.command.some((a) => /^(?:run|test)$/.test(a)));
-      if (!multi && narrowable && (after as { seconds?: number }).seconds !== undefined && (after as { seconds: number }).seconds >= limit * 0.95 && process.env.APEX_SCOPE !== "0") {
+      // Or pytest could not start from the project root: a monorepo whose packages each have a tests/conftest.py clashes
+      // there (measured: crewAI, "Plugin already registered under a different name" on old and new code alike, so the
+      // baseline read "0 passed, 1 failed"); its packages run their own tests, so only the related files run.
+      const clash = after.passed === 0 && rootClash(after.output);
+      if (!multi && narrowable && (clash || ((after as { seconds?: number }).seconds !== undefined && (after as { seconds: number }).seconds >= limit * 0.95)) && process.env.APEX_SCOPE !== "0") {
         // The narrowed run can time out too (measured: OpenJarvis, 25 related files took over 6 minutes, so old and new code
         // both read "0 passed, 1 failed" and the baseline looked broken): then fewer, closer files, down to 3.
         const timedOut = (r: unknown) => (r as { seconds?: number }).seconds !== undefined && (r as { seconds: number }).seconds >= limit * 0.95;
         for (const n of process.env.APEX_SCOPE_SHRINK === "0" ? [25] : [25, 8, 3]) {
-        if (n < 25 && !timedOut(after)) break;
-        const files = await relatedTestFiles(tdir.next, c.changes, n, /python|pytest/.test(runner.command.join(" ")));
+        if (n < 25 && !timedOut(after) && !(after.passed === 0 && rootClash(after.output))) break;
+        let files = await relatedTestFiles(tdir.next, c.changes, n, /python|pytest/.test(runner.command.join(" ")));
+        // No test file names the changed code, but the root clashes: the test folders of the packages the change is in
+        // (measured: crewAI, a change in lib/crewai-tools whose old tests never import the changed module).
+        if (!files.length && clash) files = packageTestDirs(tdir.next, c.changes.map((x) => x.path));
         if (n < 25 && files.length >= (scoped ? scoped.length - runner.command.length : Infinity)) break;
         if (files.length) {
           if (n < 25) warnings.pop();
           scoped = [...runner.command, ...files];
-          warnings.push(`the project's full test suite did not finish within ${limit}s, so only the ${files.length} test file${files.length === 1 ? "" : "s"} that mention${files.length === 1 ? "s" : ""} the changed code ran: ${files.slice(0, 4).join(", ")}${files.length > 4 ? ", ..." : ""}`);
+          warnings.push(`${clash ? "the project's test runner could not start from the project root (its packages' test setups clash there)" : `the project's full test suite did not finish within ${limit}s`}, so only the ${files.length} test file${files.length === 1 ? "" : "s"} that mention${files.length === 1 ? "s" : ""} the changed code ran: ${files.slice(0, 4).join(", ")}${files.length > 4 ? ", ..." : ""}`);
           report.tests.command = scoped.join(" ");
           after = await runSide(c.next, tdir.next);
         }
@@ -818,7 +868,11 @@ export async function verify(o: VerifyOptions): Promise<VerifyReport> {
           if (blame === "test") warnings.push(`${n} test${n === 1 ? "" : "s"} the change itself adds fail${n === 1 ? "s" : ""} (${names}), and a second look judges the new test wrong, not the code: ${trim(why, 240)}`);
           else reasons.push({ kind: "regression", summary: `${n} test${n === 1 ? "" : "s"} the change itself adds fail${n === 1 ? "s" : ""}: ${names}`, evidence: ev, hint: "The change's own tests do not pass. Fix the code, or the new test if it is the one that is wrong." });
         }
-        const couldNotRun = after.passed + after.failed === 0 && before.passed + before.failed > 0;
+        // Or the suite collapsed: tests passed before, none pass after, and the run after stopped on a load error (a syntax
+        // error, a missing module) the run before did not have. The change stopped the project loading, which no failure
+        // count shows (measured: mongoose, 1,695 passed before, "0 passed, 1 failed" after on SyntaxError, read as the one
+        // failure that was already there; 7 broken changes judged UNKNOWN).
+        const couldNotRun = (after.passed + after.failed === 0 && before.passed + before.failed > 0) || (codeTouched && suiteCollapsed(before, after));
         // The original code's tests did not run (nothing passed, something failed: a missing build or dependency): then there is no baseline to call a failure new.
         const baselineBroken = before.passed === 0 && before.failed > 0;
         if (baselineBroken && !couldNotRun) warnings.push(`the project's tests could not run on the original code (0 passed, ${before.failed} failed), so a regression cannot be told from a failure that was already there; run the tests on a clean checkout to check`);
@@ -956,7 +1010,7 @@ ${reg.evidence ?? ""}`, 1500), hint: "If that is right, update the test to the n
       // Measured on real agent pull requests: the largest group of UNKNOWN results (16 of 44) changed no code at all.
       let filesOnly = false;
       if (!codeChanged && c.changes.length && process.env.APEX_FILE_CHECKS !== "0") { cr = { kind: "node", command: ["node", "--test"], timeoutSec: 60 }; filesOnly = true; }
-      if (!cr) warnings.push(!codeChanged ? "the change edits no code (only docs, config, CI or data), so there is nothing for checks written from the task to run against; review it by hand" : (await depsMissing(c.next)) ?? "the project has no language Apex verify can write checks for (JavaScript/TypeScript, Python, Go, Rust, C/C++, and C# when the .NET SDK is installed)");
+      if (!cr) warnings.push(!codeChanged ? "the change edits no code (only docs, config, CI or data), so there is nothing for checks written from the task to run against; review it by hand" : (await depsMissing(c.next)) ?? (c.changes.some((x) => x.path.endsWith(".py")) ? "pytest is not installed for this project's Python (none in .venv or venv, nor on PATH), so no checks can run: install it into the project's environment (pip install pytest), or pass --test \"<command>\"" : "the project has no language Apex verify can write checks for (JavaScript/TypeScript, Python, Go, Rust, C/C++, and C# when the .NET SDK is installed)"));
       else {
         say(`checks: ${ck.model} writes them from the task (never from the agent's own tests)`);
         let draft: Awaited<ReturnType<typeof draftAcceptance>> = null;
@@ -1086,7 +1140,7 @@ ${reg.evidence ?? ""}`, 1500), hint: "If that is right, update the test to the n
             // Every failure is the check's own setup going wrong in one of these ways, mixed (wrong arguments, a registry entry
             // the check added twice): none reached the behaviour, so they never block (measured: OpenJarvis, DSPy checks
             // failing on a missing config argument and on "LearningRegistry already has an entry", a correct fix blocked).
-            if (blame !== "test" && variant === 0 && nowMsgs.length > 0 && nowMsgs.length >= T.failed && nowMsgs.every((m) => callShapeError(m) || duplicateEntryError(m) || (sandboxDenied(m) && !/permission|read-only|EACCES|EPERM/i.test(o.task)))) {
+            if (blame !== "test" && variant === 0 && nowMsgs.length > 0 && nowMsgs.length >= T.failed && nowMsgs.every((m) => callShapeError(m) || duplicateEntryError(m) || (sandboxDenied(m) && !/permission|read-only|EACCES|EPERM/i.test(o.task)) || (networkDenied(m) && !/offline|socket|(?:block|guard|disabl)\w* (?:the )?network|network (?:access|guard)/i.test(o.task)))) {
               push({ kind: "checks_suspect", summary: "every failing check written from the task fails in its own setup (wrong arguments to the project's code, or registering a name twice), before reaching the behaviour", evidence: trim(T.failures, 1800), hint: "The checks could not be set up, so their failures say nothing about the change; review it by hand." });
               return code;
             }
