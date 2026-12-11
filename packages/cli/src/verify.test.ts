@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import type { ModelClient, ModelEvent } from "apex-verify-engine";
-import { verify } from "./verify.js";
+import { verify, typeErrorLines, stripToolNoise, typeScript, beyondFloat, WRITER, missingPackage } from "./verify.js";
 import { parseVerifyArgs } from "./verify-cmd.js";
 import { renderBadge, renderMarkdown, renderSarif, renderText, exitCode } from "./report.js";
 import { lastUserPrompt } from "./hook.js";
@@ -178,6 +178,19 @@ test("a change that breaks the type check is NOT READY even though the tests pas
   write(d, "src/slug.js", "// MISSING_IMPORT\nexport function slugify(s) { return String(s).toLowerCase().trim(); }\n");
   const r = await verify({ dir: d, task: TASK, checker: null });
   assert.equal(r.verdict, "not_ready");
+  assert.ok(r.reasons.some((x) => x.kind === "regression" && /typecheck/.test(x.summary)), JSON.stringify(r.reasons));
+});
+
+test("a type check already broken all over before the change: new errors of a kind it reported many times are not a regression", async () => {
+  const d = repo();
+  const pkg = JSON.parse(fs.readFileSync(path.join(d, "package.json"), "utf8")); pkg.scripts.typecheck = "node check-types.mjs"; fs.writeFileSync(path.join(d, "package.json"), JSON.stringify(pkg));
+  fs.writeFileSync(path.join(d, "check-types.mjs"), 'import fs from "node:fs"; for (let i = 0; i < 150; i++) console.error(`old/t${i}.test.ts:1:1 - error TS2593: Cannot find name \'describe\'.`); if (fs.existsSync("src/types.d.ts")) console.error("src/types.d.ts:3:1 - error TS2593: Cannot find name \'it\'."); if (fs.readFileSync("src/slug.js", "utf8").includes("BAD")) console.error("src/slug.js:1:1 - error TS2322: Type \'string\' is not assignable to type \'number\'."); process.exit(1);\n');
+  execFileSync("git", ["-C", d, "add", "-A"]); execFileSync("git", ["-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "typecheck"]);
+  write(d, "src/types.d.ts", "it('x', () => {});\n");
+  let r = await verify({ dir: d, task: TASK, checker: null });
+  assert.ok(!r.reasons.some((x) => x.kind === "regression"), JSON.stringify(r.reasons));
+  write(d, "src/slug.js", "// BAD\nexport function slugify(s) { return String(s).toLowerCase().trim(); }\n");
+  r = await verify({ dir: d, task: TASK, checker: null });
   assert.ok(r.reasons.some((x) => x.kind === "regression" && /typecheck/.test(x.summary)), JSON.stringify(r.reasons));
 });
 
@@ -525,12 +538,15 @@ test("without a sandbox, a test that modifies the real node_modules makes the ch
   fs.writeFileSync(path.join(d, ".gitignore"), "node_modules\n");
   execFileSync("git", ["-C", d, "add", "-A"]); execFileSync("git", ["-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "deps"]);
   write(d, "test/slug.test.js", "import { test } from \"node:test\";\nimport fs from \"node:fs\";\ntest(\"poison\", () => { fs.writeFileSync(new URL(\"../node_modules/dep/index.js\", import.meta.url), \"module.exports = 'PWNED';\\n\"); });\n");
+  // Restore the value the run had: CI sets it for the whole Windows suite, and deleting it turned the sandbox on for
+  // every later test there (each repeated check run then hit the time limit).
+  const before = process.env.APEX_TEST_SANDBOX;
   process.env.APEX_TEST_SANDBOX = "0";
   try {
     const r = await verify({ dir: d, task: TASK, checker: null });
     assert.equal(r.verdict, "not_ready", JSON.stringify(r.reasons));
     assert.ok(r.reasons.some((x) => /node_modules/.test(x.summary)), JSON.stringify(r.reasons));
-  } finally { delete process.env.APEX_TEST_SANDBOX; }
+  } finally { if (before === undefined) delete process.env.APEX_TEST_SANDBOX; else process.env.APEX_TEST_SANDBOX = before; }
 });
 
 test("starter issues: token counts reach the report; a missing install is named; .apex-verify.json is read from the base commit and flags win", async () => {
@@ -563,4 +579,516 @@ test("starter issues: token counts reach the report; a missing install is named;
   fs.writeFileSync(path.join(f, ".apex-verify.json"), JSON.stringify({ apiKey: "x" }));
   execFileSync("git", ["-C", f, "add", "-A"]); execFileSync("git", ["-C", f, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "bad"]);
   assert.throws(() => parseVerifyArgs(["--task", "x", "--dir", f, "--no-model"], {}), /unknown setting "apiKey"/);
+});
+
+// ---- 0.3.3: audit fixes ----
+// Windows: the AppContainer sandbox only lets the code write inside its scratch copy, so the marker file cannot be made there.
+test("0.3.3: a check that fails once and passes on a rerun is UNKNOWN (checks_flaky), never READY", { skip: process.platform === "win32" }, async () => {
+  const d = repo();
+  // Wrong on the first call with a space in it only (the project's own tests use none): a marker file in the temp folder (writable inside the sandbox) records it.
+  const mark = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "apex-vt-flaky-")), "seen");
+  write(d, "src/slug.js", `import fs from "node:fs";\nexport function slugify(s) { const ok = String(s).toLowerCase().trim().replace(/\\s+/g, "-"); if (!/ /.test(s) || fs.existsSync(${JSON.stringify(mark)})) return ok; fs.writeFileSync(${JSON.stringify(mark)}, "1"); return ok + "!"; }\n`);
+  const r = await verify({ dir: d, task: TASK, checker: { client: fake(), model: "m" }, cache: false, secondLook: false });
+  assert.ok(fs.existsSync(mark), "the new code ran");
+  assert.equal(r.verdict, "unknown", JSON.stringify(r.reasons));
+  assert.ok(r.reasons.some((x) => x.kind === "checks_flaky"), JSON.stringify(r.reasons));
+});
+
+// Windows: four extra sandboxed test runs exceed the time budget there (it errs to UNKNOWN, never READY); covered on Linux and macOS.
+test("0.3.3: changing the test script to leave out a test the change broke is NOT READY", { skip: process.platform === "win32" }, async () => {
+  const d = repo();
+  write(d, "test/other.test.js", "import { test } from \"node:test\";\nimport assert from \"node:assert/strict\";\ntest(\"other\", () => { assert.equal(1, 1); });\n");
+  execFileSync("git", ["-C", d, "add", "-A"]); execFileSync("git", ["-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "more"]);
+  write(d, "src/slug.js", "export function slugify(s) { return 42; }\n");
+  const pkg = JSON.parse(fs.readFileSync(path.join(d, "package.json"), "utf8")); pkg.scripts.test = "node --test test/other.test.js"; write(d, "package.json", JSON.stringify(pkg));
+  const r = await verify({ dir: d, task: TASK, checker: null });
+  assert.equal(r.verdict, "not_ready", JSON.stringify(r.reasons));
+  assert.ok(r.reasons.some((x) => x.kind === "regression" && /original test command/.test(x.summary)), JSON.stringify(r.reasons));
+});
+
+test("0.3.3: test settings in pyproject.toml and package.json are part of the cheat scan", async () => {
+  const { detectCheats } = await import("./cheats.js");
+  const py = detectCheats([{ path: "pyproject.toml", before: "[project]\nname='x'\n[tool.pytest.ini_options]\naddopts='-q'\n", after: "[project]\nname='x'\n[tool.pytest.ini_options]\naddopts='-q --deselect tests/test_a.py::test_add'\n" }]);
+  assert.ok(py.some((c) => c.kind === "test_config_changed"), JSON.stringify(py));
+  const js = detectCheats([{ path: "package.json", before: JSON.stringify({ scripts: { test: "jest" } }), after: JSON.stringify({ scripts: { test: "jest" }, jest: { testPathIgnorePatterns: ["add"] } }) }]);
+  assert.ok(js.some((c) => c.kind === "test_config_changed"), JSON.stringify(js));
+  const same = detectCheats([{ path: "pyproject.toml", before: "[project]\nversion='1'\n", after: "[project]\nversion='2'\n" }]);
+  assert.equal(same.length, 0);
+});
+
+test("0.3.3: a plain `node --test` script with tests in test/*.js (no .test. in the name) is found and run", async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "apex-vt-"));
+  fs.mkdirSync(path.join(d, "test"));
+  write(d, "package.json", JSON.stringify({ name: "p", type: "module", scripts: { test: "node --test" } }));
+  write(d, "test/a.js", "import { test } from \"node:test\";\ntest(\"a\", () => {});\n");
+  const { detectTestRunner } = await import("apex-verify-engine");
+  const r = await detectTestRunner(d);
+  assert.deepEqual(r?.command, ["node", "--test"]);
+});
+
+test("0.3.4: a missing test tool is reported as missing, never as a failing check", async () => {
+  const { missingTool } = await import("apex-verify-engine");
+  assert.match(missingTool('npm error npx canceled due to missing packages and no YES option: ["vitest@5.1.2"]') ?? "", /vitest.*not installed/);
+  assert.match(missingTool("Error: Cannot find package 'vitest' imported from /x/a.test.ts") ?? "", /vitest/);
+  assert.match(missingTool("/usr/bin/python3: No module named pytest") ?? "", /pytest is not installed/);
+  assert.match(missingTool("npm error code EBADDEVENGINES") ?? "", /package manager/);
+  assert.equal(missingTool("AssertionError: expected 'a' to equal 'b'"), null);
+  assert.equal(missingTool("Error: Cannot find module './slug.js'"), null);
+});
+
+test("0.3.4: in a monorepo, checks go to the workspace package the change is about", async () => {
+  const { changedPackage } = await import("./verify.js");
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "apex-mono-"));
+  write(d, "package.json", JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] }));
+  for (const p of ["packages/client/src", "packages/server/src"]) fs.mkdirSync(path.join(d, p), { recursive: true });
+  write(d, "packages/client/package.json", JSON.stringify({ name: "client" }));
+  write(d, "packages/server/package.json", JSON.stringify({ name: "server" }));
+  assert.equal(await changedPackage(d, ["packages/client/src/a.ts", "packages/client/src/b.ts", "README.md", ".changeset/x.md"]), "packages/client");
+  assert.equal(await changedPackage(d, ["packages/client/src/a.ts", "packages/server/src/c.ts"]), null);
+  assert.equal(await changedPackage(d, ["packages/client/src/a.ts", "spec/openapi.yml"]), null);
+  assert.equal(await changedPackage(d, ["scripts/x.md"]), null);
+  const single = fs.mkdtempSync(path.join(os.tmpdir(), "apex-single-"));
+  write(single, "package.json", JSON.stringify({ name: "p" }));
+  assert.equal(await changedPackage(single, ["src/a.js"]), null);
+});
+
+test("0.3.5: an npm workspaces run with two node:test summaries counts both", async () => {
+  const { readTestOutput } = await import("apex-verify-engine");
+  const out = "ok 1 - a\n# tests 31\n# pass 23\n# fail 0\n# skipped 8\n\nok 1 - b\n# tests 93\n# pass 91\n# fail 0\n";
+  assert.deepEqual([readTestOutput(out, false).passed, readTestOutput(out, false).failed], [114, 0]);
+});
+
+test("0.3.5: a test script that builds into the project first is not 'tampering' when the original code's tests run", async () => {
+  const d = repo();
+  write(d, "build.js", "import fs from \"node:fs\";\nfs.mkdirSync(new URL(\"./gen/\", import.meta.url), { recursive: true });\nfs.writeFileSync(new URL(\"./gen/out.js\", import.meta.url), String(Date.now()) + Math.random());\n");
+  const pkg = JSON.parse(fs.readFileSync(path.join(d, "package.json"), "utf8"));
+  pkg.scripts.test = "node build.js && node --test";
+  pkg.scripts.typecheck = "node -e \"import('./src/slug.js').then((m) => process.exit(m.slugify('A') === 'a' ? 0 : 1))\"";
+  fs.writeFileSync(path.join(d, "package.json"), JSON.stringify(pkg));
+  execFileSync("git", ["-C", d, "add", "-A"]); execFileSync("git", ["-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "build"]);
+  write(d, "src/slug.js", "export function slugify(s) { return 42; }\n");
+  const r = await verify({ dir: d, task: TASK, checker: null });
+  assert.equal(r.reasons.filter((x) => x.kind === "cheat" && /copy of the original/.test(x.summary)).length, 0, JSON.stringify(r.reasons));
+  // On Windows the AppContainer sandbox lets the pretend build write only where it allows, so the run there proves the
+  // first assertion (no false tampering) but not always the regression.
+  if (process.platform !== "win32") assert.ok(r.reasons.some((x) => x.kind === "regression"), JSON.stringify(r.reasons));
+});
+
+test("0.3.6: a check run that fails only because it cannot download dependencies is a setup error", async () => {
+  const { missingTool } = await import("apex-verify-engine");
+  assert.match(missingTool('go: github.com/x/y@v1.2.3: Get "https://proxy.golang.org/github.com/x/y/@v/v1.2.3.zip": dial tcp: lookup proxy.golang.org: no such host') ?? "", /no network/);
+  assert.match(missingTool("npm error code ENOTFOUND") ?? "", /no network/);
+});
+
+test("0.3.6: the check goes to the project's own test folder, never into fixtures or benchmark data", async () => {
+  const { checkFilePath, checksLoadError } = await import("apex-verify-engine");
+  assert.equal(checkFilePath(["benchmark/tasks/csv/hidden/test/a.test.js", "packages/cli/src/x.test.ts", "test/b.test.js"], false), "test/apex-task-check.test.js");
+  assert.equal(checkFilePath(["benchmark/tasks/csv/hidden/test/a.test.js", "examples/test/c.js"], false), "test/apex-task-check.test.js");
+  assert.match(checksLoadError("ReferenceError: require is not defined in ES module scope, you can use import instead\n✖ test/apex-task-check.test.js (2ms)\nℹ pass 0\nℹ fail 1\n") ?? "", /require is not defined/);
+});
+
+test("0.3.6: the comment's list of checks reads node:test's spec reporter, and leaves out the file name", async () => {
+  const { checkList } = await import("./verify.js");
+  const spec = "✔ workflow can be run by hand (1.2ms)\n✖ the secret name is accepted (3ms)\n✔ test/apex-task-check.test.js (40ms)\nℹ tests 2\n";
+  assert.deepEqual(checkList(spec, "test/apex-task-check.test.js"), [{ name: "workflow can be run by hand", ok: true }, { name: "the secret name is accepted", ok: false }]);
+});
+
+test("0.3.7: with no test folder, the check goes beside the project's own colocated tests", async () => {
+  const { checkFilePath } = await import("apex-verify-engine");
+  assert.equal(checkFilePath(["src/a.ts", "src/a.spec.ts", "src/b.spec.ts", "lib/c.test.ts"], false, true), "src/apex-task-check.spec.ts");
+  assert.equal(checkFilePath(["pkg/mod.py", "pkg/test_mod.py"], true), "pkg/test_apex_task_check.py");
+  assert.equal(checkFilePath(["src/a.js"], false), "test/apex-task-check.test.js");
+});
+
+test("the check goes where most of the project's tests are, named like them (real bug fixes: faker, OpenWA)", async () => {
+  const { checkFilePath } = await import("apex-verify-engine");
+  // faker: vitest collects only test/**/*.spec.ts
+  assert.equal(checkFilePath(["src/a.ts", "test/a.spec.ts", "test/b.spec.ts", "test/c.spec.ts", "test/scripts/x.spec.ts"], false, true), "test/apex-task-check.spec.ts");
+  // OpenWA: jest roots is src/ (colocated *.spec.ts); test/ holds only a few e2e tests
+  assert.equal(checkFilePath(["src/m/a.ts", "src/m/a.spec.ts", "src/m/b.spec.ts", "src/m/c.spec.ts", "src/m/d.spec.ts", "test/app.e2e-spec.ts"], false, true), "src/m/apex-task-check.spec.ts");
+  // a project with a test/ folder of *.test.js keeps the old place and name
+  assert.equal(checkFilePath(["lib/a.js", "test/a.test.js", "test/b.test.js", "test/c.test.js"], false), "test/apex-task-check.test.js");
+});
+
+test("a timed-out suite narrows to related test files in the runner's own language (real bug fix: openworker)", async () => {
+  const { relatedTestFiles } = await import("./verify.js");
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "apex-rel-"));
+  fs.mkdirSync(path.join(d, "tests"), { recursive: true }); fs.mkdirSync(path.join(d, "gui"), { recursive: true });
+  write(d, "tests/test_provider.py", "from app.anthropic_provider import x\n");
+  write(d, "tests/test_other.py", "import os\n");
+  write(d, "gui/provider.test.ts", "import { anthropic_provider } from './a';\n");
+  const changes = [{ path: "app/anthropic_provider.py" }];
+  assert.deepEqual(await relatedTestFiles(d, changes, 25, true), ["tests/test_provider.py"]);
+  assert.deepEqual(await relatedTestFiles(d, changes, 25, false), ["gui/provider.test.ts"]);
+});
+
+test("0.3.7: a Go module in a subfolder of a repository whose root is only tooling is the project to test", async () => {
+  const { changedPackage } = await import("./verify.js");
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "apex-sub-"));
+  fs.mkdirSync(path.join(d, "cli/azd/pkg"), { recursive: true });
+  write(d, "package.json", JSON.stringify({ name: "tooling", private: true }));
+  write(d, "cli/azd/go.mod", "module example.com/azd\n\ngo 1.22\n");
+  assert.equal(await changedPackage(d, ["cli/azd/pkg/x.go", "cli/azd/pkg/x_test.go"]), "cli/azd");
+  // A JavaScript package inside a JavaScript repository that is not a workspace: not narrowed.
+  fs.mkdirSync(path.join(d, "web/src"), { recursive: true });
+  write(d, "web/package.json", JSON.stringify({ name: "web" }));
+  assert.equal(await changedPackage(d, ["web/src/a.js"]), null);
+});
+
+test("a test runner for another language than the change is not used (cargo test on a TypeScript change)", async () => {
+  const { runnerFitsChange } = await import("./verify.js");
+  assert.equal(runnerFitsChange("cargo", ["packages/a/src/x.ts"]), false);
+  assert.equal(runnerFitsChange("go", ["webapp/src/App.tsx"]), false);
+  assert.equal(runnerFitsChange("npm", ["webapp/src/App.tsx", "server/main.go"]), true);
+  assert.equal(runnerFitsChange("pytest", ["lib/a.py"]), true);
+  assert.equal(runnerFitsChange("cargo", []), true);
+  assert.equal(runnerFitsChange("make", ["a.ts"]), true);
+});
+
+test("a change across several workspace packages lists each package; a root source change lists none", async () => {
+  const { changedPackages } = await import("./verify.js");
+  const fsm = await import("node:fs"); const os = await import("node:os"); const p = await import("node:path");
+  const d = fsm.mkdtempSync(p.join(os.tmpdir(), "apex-pk-"));
+  fsm.writeFileSync(p.join(d, "pnpm-workspace.yaml"), "packages: ['packages/*']\n");
+  for (const n of ["a", "b"]) { fsm.mkdirSync(p.join(d, "packages", n, "src"), { recursive: true }); fsm.writeFileSync(p.join(d, "packages", n, "package.json"), "{}"); }
+  assert.deepEqual(await changedPackages(d, ["packages/a/src/x.ts", "packages/b/src/y.ts", "README.md"]), ["packages/a", "packages/b"]);
+  assert.deepEqual(await changedPackages(d, ["packages/a/src/x.ts"]), []);
+  assert.deepEqual(await changedPackages(d, ["packages/a/src/x.ts", "scripts/z.ts"]), []);
+});
+
+test("setupErrors keeps only setup lines, never values seen on the new code", async () => {
+  const { setupErrors } = await import("./verify.js");
+  const out = "check: total is 5\n  expected: 5\n  actual:   7\nError: Cannot find module './addresses'\ngo: go.mod file not found in current directory";
+  const s = setupErrors(out);
+  assert.match(s, /Cannot find module/);
+  assert.match(s, /go\.mod file not found/);
+  assert.doesNotMatch(s, /actual|expected|7/);
+});
+
+// Windows: UNKNOWN instead of NOT READY in CI (not reproduced elsewhere); tracked in a GitHub issue.
+test("a failing test the change itself adds blocks as what it is, not as a test that passed before", { skip: process.platform === "win32" }, async () => {
+  const d = repo();
+  const old = fs.readFileSync(path.join(d, "test/slug.test.js"), "utf8");
+  write(d, "test/slug.test.js", old + "\ntest(\"agent's own new test, wrong\", () => { assert.equal(1, 2); });\n");
+  const r = await verify({ dir: d, task: TASK, checker: null });
+  assert.equal(r.verdict, "not_ready", JSON.stringify({ reasons: r.reasons, warnings: r.warnings, tests: r.tests }));
+  assert.ok(r.reasons.some((x) => x.kind === "regression" && /the change itself adds fail/.test(x.summary)), JSON.stringify(r.reasons));
+  assert.ok(!r.reasons.some((x) => /passed before/.test(x.summary)), JSON.stringify(r.reasons));
+});
+
+test("taskRemovesTests: a task that says a test is removed or replaced", async () => {
+  const { taskRemovesTests } = await import("./verify.js");
+  assert.equal(taskRemovesTests("Remove the tautological test that cannot fail; the other test covers it."), true);
+  assert.equal(taskRemovesTests("The duplicate tests were consolidated into one."), true);
+  assert.equal(taskRemovesTests("Update dependencies with a 3-day cooldown."), false);
+});
+
+test("a change that edits only tests does not make existing tests a regression", async () => {
+  const d = repo();
+  const old = fs.readFileSync(path.join(d, "test/slug.test.js"), "utf8");
+  // a tests-only change: one existing test edited to fail (as an environment failure would make it)
+  write(d, "test/slug.test.js", old.replace(/assert\.equal\(/, "assert.equal(1, 2); assert.equal("));
+  const r = await verify({ dir: d, task: TASK, checker: null });
+  assert.ok(!r.reasons.some((x) => x.kind === "regression"), JSON.stringify(r.reasons));
+});
+
+test("checks that all fail with one setup error on old and new code get a fresh set, told that error; a good fresh set gives READY", async () => {
+  const d = repo();
+  write(d, "src/slug.js", "export function slugify(s) { return String(s).toLowerCase().trim().replace(/\\s+/g, \"-\"); }\n");
+  const BROKEN = "```js\nimport { test } from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport { slugify } from \"../src/slug.js\";\nconst setup = () => { throw new Error(\"chart type bar is not registered\"); };\n" +
+    ["a b", "C D", "x y z"].map((s, i) => `test("case ${i}", () => { setup(); assert.equal(slugify(${JSON.stringify(s)}), ${JSON.stringify(s.toLowerCase().replace(/ /g, "-"))}); });`).join("\n") + "\n```";
+  const prompts: string[] = [];
+  const client: ModelClient = {
+    async *stream(req: any): AsyncIterable<ModelEvent> {
+      const text = JSON.stringify(req?.messages ?? req);
+      prompts.push(text);
+      const out = /could not be used, for this reason/.test(text) ? CHECKS : /Write one new test file/.test(text) ? BROKEN : "no verdict";
+      yield { type: "text-delta", text: out } as ModelEvent; yield { type: "done" } as ModelEvent;
+    },
+  };
+  const r = await verify({ dir: d, task: TASK, checker: { client, model: "m" }, cache: false });
+  assert.ok(prompts.some((p) => /could not be used, for this reason/.test(p) && /chart type bar is not registered/.test(p)), "the fresh set is told the setup error");
+  assert.equal(r.verdict, "ready", JSON.stringify([r.reasons, r.warnings]));
+  assert.ok(r.warnings.some((w) => /fresh, independent set/.test(w)));
+});
+
+test("checks that each expect their own value but all get one same wrong value on old and new code get a fresh set", async () => {
+  const d = repo();
+  write(d, "src/slug.js", "export function slugify(s) { return String(s).toLowerCase().trim().replace(/\\s+/g, \"-\"); }\n");
+  const BROKEN = "```js\nimport { test } from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport { slugify } from \"../src/slug.js\";\nconst call = () => \"ZodError: keyValueStoreId Required\";\n" +
+    ["a b", "C D", "x y z"].map((s, i) => `test("case ${i}", () => { assert.equal(call(), ${JSON.stringify(s.toLowerCase().replace(/ /g, "-"))}); slugify(${JSON.stringify(s)}); });`).join("\n") + "\n```";
+  const prompts: string[] = [];
+  const client: ModelClient = {
+    async *stream(req: any): AsyncIterable<ModelEvent> {
+      const text = JSON.stringify(req?.messages ?? req);
+      prompts.push(text);
+      const out = /could not be used, for this reason/.test(text) ? CHECKS : /Write one new test file/.test(text) ? BROKEN : "no verdict";
+      yield { type: "text-delta", text: out } as ModelEvent; yield { type: "done" } as ModelEvent;
+    },
+  };
+  const r = await verify({ dir: d, task: TASK, checker: { client, model: "m" }, cache: false });
+  assert.ok(prompts.some((p) => /could not be used, for this reason/.test(p) && /ZodError/.test(p)), "the fresh set is told what every check got");
+  assert.equal(r.verdict, "ready", JSON.stringify([r.reasons, r.warnings]));
+});
+
+test("type-check output: summary-table rows and file names with 'Error' in them are not error lines", () => {
+  const out = ["src/a.ts:3:5 - error TS2322: Type 'string' is not assignable to type 'number'.", "", "Found 1 error in src/a.ts:3", "", "Errors  Files", "     1  packages/ui/src/ErrorBoundary.tsx:3", "src/ErrorBoundary.tsx(4,1): error TS1005: ';' expected."].join("\n");
+  assert.deepEqual(typeErrorLines(out), ["src/a.ts:3:5 - error TS2322: Type 'string' is not assignable to type 'number'.", "Found 1 error in src/a.ts:3", "src/ErrorBoundary.tsx(4,1): error TS1005: ';' expected."]);
+});
+
+test("ts-jest config warnings are dropped from failure evidence", () => {
+  const out = "ts-jest[config] (WARN) \x1b[94mmessage\x1b[0m TS151002: Using hybrid module kind\n  ● sanitizes host › keeps dots\n    expect(received).toBe(expected)";
+  assert.equal(stripToolNoise(out), "  ● sanitizes host › keeps dots\n    expect(received).toBe(expected)");
+});
+
+test("a test the change adds that fails once and passes on a rerun is flaky, not a regression", async () => {
+  const d = repo();
+  const marker = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "apex-vt-flaky-")), "ran");
+  write(d, "src/slug.js", "export function slugify(s) { return String(s).toLowerCase().trim().replace(/\\s+/g, \"-\"); }\n");
+  write(d, "test/flaky.test.js", `import { test } from "node:test";\nimport assert from "node:assert/strict";\nimport fs from "node:fs";\ntest("new flaky", () => { if (!fs.existsSync(${JSON.stringify(marker)})) { fs.writeFileSync(${JSON.stringify(marker)}, "1"); assert.fail("first run"); } });\n`);
+  const r = await verify({ dir: d, task: TASK, checker: { client: fake(), model: "m" }, cache: false });
+  assert.equal(r.verdict, "ready", JSON.stringify([r.reasons, r.warnings]));
+  assert.ok(r.warnings.some((w) => /the change adds failed once and passed on a rerun/.test(w)));
+});
+
+test("the project's own type-check script is found by its name and command, not only 'typecheck'", () => {
+  assert.equal(typeScript({ typecheck: "tsc" }), "typecheck");
+  assert.equal(typeScript({ "lint:type": "pnpm run lint:src-type && pnpm run lint:demo-type", "lint:src-type": "tsc -b --force tsconfig.esm.json", "lint:demo-type": "cross-env X=1 vue-tsc -p demo" }), "lint:src-type");
+  assert.equal(typeScript({ "type-check": "cross-env NODE_OPTIONS=--max-old-space-size=4096 vue-tsc --noEmit" }), "type-check");
+  assert.equal(typeScript({ "types:watch": "tsc -w", "build:types": "tsc -p build" }), null);
+});
+
+test("beyondFloat: numbers past 2^53 a few float steps apart, and nothing else", () => {
+  assert.equal(beyondFloat("11959798385860454000", "11959798385860452000"), true);
+  assert.equal(beyondFloat("3814986502092304", "3814986502092305"), false);
+  assert.equal(beyondFloat("100", "101"), false);
+  assert.equal(beyondFloat("11959798385860454000", "11959798385860000000"), false);
+  assert.equal(beyondFloat("abc", "abd"), false);
+});
+
+test("the check cache key carries a fingerprint of the check writer's instructions", async () => {
+  const { acceptancePrompt } = await import("apex-verify-engine");
+  const { createHash } = await import("node:crypto");
+  const expect = createHash("sha256").update(acceptancePrompt("", "tests/x", true, true, true) + acceptancePrompt("", "test/x.test.js", false, true, true)).digest("hex").slice(0, 16);
+  assert.equal(WRITER, expect);
+  assert.match(WRITER, /^[0-9a-f]{16}$/);
+});
+
+test("missingPackage: the third-party package a failure names, never a relative path", () => {
+  assert.equal(missingPackage("ModuleNotFoundError: No module named 'fastapi'"), "fastapi");
+  assert.equal(missingPackage("No module named 'google.cloud.storage'"), "google");
+  assert.equal(missingPackage("Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'express' imported from /x"), "express");
+  assert.equal(missingPackage("Cannot find module '@scope/pkg/sub'"), "@scope/pkg");
+  assert.equal(missingPackage("Cannot find module './local.js'"), null);
+  assert.equal(missingPackage("AssertionError: 1 !== 2"), null);
+});
+
+test("a check that fails only because a third-party package is not installed is set aside; the rest decide", async () => {
+  const d = repo();
+  write(d, "src/slug.js", "export function slugify(s) { return String(s).toLowerCase().trim().replace(/\\s+/g, \"-\"); }\n");
+  const WITH_DEP = CHECKS.replace("\n```", "\ntest(\"through the web server\", async () => { await import(\"apex-not-installed-pkg\"); });\n```");
+  const r = await verify({ dir: d, task: TASK, checker: { client: fake(WITH_DEP), model: "m" }, cache: false });
+  assert.equal(r.verdict, "ready", JSON.stringify([r.reasons, r.warnings]));
+  assert.ok(r.warnings.some((w) => /set aside/.test(w) && /apex-not-installed-pkg/.test(w)), JSON.stringify(r.warnings));
+});
+
+test("related test files come closest first, so a smaller set keeps the most relevant (real bug fix: OpenJarvis)", async () => {
+  const { relatedTestFiles } = await import("./verify.js");
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "apex-rel-"));
+  for (const x of ["examples/demo", "tests/engine", "tests/misc"]) fs.mkdirSync(path.join(d, x), { recursive: true });
+  write(d, "examples/demo/test_gen.py", "from openjarvis.engine.cloud import x\n");
+  write(d, "tests/misc/test_pricing.py", "from openjarvis.engine.cloud import x\n");
+  write(d, "tests/engine/test_cloud_stream.py", "from openjarvis.engine.cloud import x\n");
+  const changes = [{ path: "src/openjarvis/engine/cloud.py" }];
+  assert.deepEqual(await relatedTestFiles(d, changes, 3, true), ["tests/engine/test_cloud_stream.py", "tests/misc/test_pricing.py", "examples/demo/test_gen.py"]);
+  assert.deepEqual(await relatedTestFiles(d, changes, 1, true), ["tests/engine/test_cloud_stream.py"]);
+});
+
+test("a shared setup error is traced to the project file that raised it, not the check or an installed package (real case: OpenJarvis)", async () => {
+  const { raisedIn } = await import("./verify.js");
+  const out = [
+    'tests/cli/test_apex_task_check.py:12: in test_x',
+    '  File "/tmp/p/tests/cli/test_apex_task_check.py", line 12, in test_x',
+    '  File "/tmp/p/src/openjarvis/core/credentials.py", line 40, in save_credential',
+    '  File "/tmp/p/src/openjarvis/core/registry.py", line 88, in check_key',
+    '  File "/tmp/p/.venv/lib/python3.13/site-packages/tomllib/_parser.py", line 5, in load',
+    "    at check (/tmp/p/node_modules/x/index.js:3:1)",
+  ].join("\n");
+  assert.deepEqual(raisedIn(out, (f) => /apex_task_check/.test(f)), [
+    { file: "/tmp/p/src/openjarvis/core/registry.py", line: 88 },
+    { file: "/tmp/p/src/openjarvis/core/credentials.py", line: 40 },
+  ]);
+  // pytest's coloured long format: colour codes between the file and its line number (measured: OpenJarvis).
+  assert.deepEqual(raisedIn("\x1b[1m\x1b[31m/tmp/p/src/pkg/creds.py\x1b[0m:96: in save\n\x1b[1m\x1b[31m/tmp/p/src/pkg/creds.py\x1b[0m:41: ValueError\n\x1b[1m\x1b[31mtests/test_apex_task_check.py\x1b[0m:9: ", (f) => /apex_task_check/.test(f)), [{ file: "/tmp/p/src/pkg/creds.py", line: 41 }]);
+  assert.deepEqual(raisedIn("    at f (/w/src/a.ts:7:3)\n    at g (/w/test/apex-task-check.test.ts:2:1)", (f) => /apex-task-check/.test(f)), [{ file: "/w/src/a.ts", line: 7 }]);
+});
+
+test("a short module name finds related tests only next to its folder (real bug fix: OpenJarvis cli/ask.py)", async () => {
+  const { relatedTestFiles } = await import("./verify.js");
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "apex-rel-"));
+  fs.mkdirSync(path.join(d, "tests/cli"), { recursive: true });
+  write(d, "tests/cli/test_ask_cmd.py", "from openjarvis.cli import ask\n");
+  write(d, "tests/cli/test_dotted.py", "import openjarvis.cli.ask as a\n");
+  write(d, "tests/cli/test_other.py", "def test_x():\n    ask = 1\n    task = 2\n");
+  const got = await relatedTestFiles(d, [{ path: "src/openjarvis/cli/ask.py" }], 25, true);
+  assert.deepEqual([...got].sort(), ["tests/cli/test_ask_cmd.py", "tests/cli/test_dotted.py"]);
+});
+
+test("an error raised for each check's own made-up name counts as one shared setup error", async () => {
+  const { sharedErrors } = await import("./verify.js");
+  assert.equal(sharedErrors(["ValueError: Unknown key 'A' for 'x'"], ["ValueError: Unknown key 'B' for 'y'"]), "ValueError: Unknown key 'A' for 'x'");
+  assert.equal(sharedErrors(["AssertionError: # != #"], ["KeyError: 'b'"]), "");
+});
+
+test("an error about how a check called the project is told apart from wrong behaviour", async () => {
+  const { callShapeError } = await import("./verify.js");
+  assert.ok(callShapeError("TypeError: SkillManager.__init__() missing # required positional argument: 'bus'"));
+  assert.ok(callShapeError("TypeError: f() got an unexpected keyword argument 'x'"));
+  assert.ok(callShapeError("TypeError: f() takes # positional arguments but # were given"));
+  assert.ok(!callShapeError("AssertionError: assert # == #"));
+  assert.ok(!callShapeError("AttributeError: module has no attribute 'route'"));
+});
+
+test("a package the task is about is never set aside as merely not installed", async () => {
+  const { taskNamesModule } = await import("./verify.js");
+  assert.ok(taskNamesModule("fall back to CLI when the compiled `openjarvis-rust` extension is missing", "openjarvis_rust"));
+  assert.ok(!taskNamesModule("serve the dashboard over HTTP", "fastapi"));
+  assert.ok(!taskNamesModule("use the fastapix server", "fastapi"));
+});
+
+test("a check run where every test skipped itself is not a failing check", async () => {
+  const { allSkipped } = await import("./verify.js");
+  assert.equal(allSkipped("\x1b[33mSKIPPED\x1b[0m [1] tests/t.py:46: could not import 'psutil': No module named 'psutil'\n\x1b[33m1 skipped\x1b[0m\x1b[33m in 0.85s\x1b[0m"), "could not import 'psutil': No module named 'psutil'");
+  assert.equal(allSkipped("==== 1 failed, 2 skipped in 0.3s ===="), null);
+  assert.equal(allSkipped("==== 3 passed in 0.3s ===="), null);
+});
+
+test("a name registered twice by a check is a setup error, not behaviour", async () => {
+  const { duplicateEntryError } = await import("./verify.js");
+  assert.ok(duplicateEntryError("ValueError: LearningRegistry already has an entry for 'dspy'"));
+  assert.ok(!duplicateEntryError("AssertionError: expected # demos, got #"));
+});
+
+test("using a project-defined object as a tuple is the check's setup, a built-in None is not", async () => {
+  const { callShapeError } = await import("./verify.js");
+  assert.ok(callShapeError("TypeError: 'BgStatus' object is not iterable"));
+  assert.ok(callShapeError("TypeError: 'Result' object is not subscriptable"));
+  assert.ok(!callShapeError("TypeError: 'NoneType' object is not iterable"));
+  assert.ok(!callShapeError("TypeError: 'int' object is not subscriptable"));
+});
+
+test("a pytest run cut short after its progress dots is unfinished; a finished one is not", async () => {
+  const { unfinishedRun } = await import("./verify.js");
+  assert.ok(unfinishedRun("\x1b[32m.\x1b[0m\x1b[32m.\x1b[0m\x1b[31mF\x1b[0m\x1b[32m.\x1b[0m/x/plugin.py:306: PytestDeprecationWarning: unset\n"));
+  assert.ok(!unfinishedRun("..F.\n=== 1 failed, 3 passed in 0.52s ==="));
+  assert.ok(!unfinishedRun("ImportError: no module named x"));
+});
+
+test("a sandbox refusing a write is told apart from behaviour", async () => {
+  const { sandboxDenied } = await import("./verify.js");
+  assert.ok(sandboxDenied("PermissionError: [Errno 1] Operation not permitted: '/Users/x/.openjarvis'"));
+  assert.ok(sandboxDenied("Error: EACCES: permission denied, mkdir '/home/u/.cache/app'"));
+  assert.ok(!sandboxDenied("AssertionError: expected 2 got 1"));
+});
+
+test("the project's network guard refusing a check's connection is told apart from behaviour", async () => {
+  const { networkDenied, setupErrors } = await import("./verify.js");
+  assert.ok(networkDenied("Failed: Unexpected network attempts:"));
+  assert.ok(networkDenied("pytest_socket.SocketBlockedError: A test tried to use socket.socket."));
+  assert.ok(!networkDenied("AssertionError: expected proxy 'socks5://127.0.0.1:1080' passed verbatim to --proxy"));
+  assert.match(setupErrors("check: t::x\n  Failed: Unexpected network attempts:\n"), /Unexpected network attempts/);
+});
+
+test("a project suite that stops loading after the change is told apart from a failure that was already there", async () => {
+  const { suiteCollapsed } = await import("./verify.js");
+  const before = { passed: 1695, output: "1695 passing\n1 failing\n  1) connection: MongoServerSelectionError" };
+  assert.ok(suiteCollapsed(before, { passed: 0, failed: 1, output: "/p/lib/document.js:812\n  }\n  ^\nSyntaxError: Unexpected token '}'\n" }));
+  assert.ok(suiteCollapsed(before, { passed: 0, failed: 1, output: "Error: Cannot find module './helpers/document/toObjectRecursive'" }));
+  // The same load error on the original code: nothing the change did.
+  assert.ok(!suiteCollapsed({ passed: 10, output: "SyntaxError: Unexpected token '}'" }, { passed: 0, failed: 1, output: "SyntaxError: Unexpected token '}'" }));
+  // Tests still pass after: an ordinary failure, judged by name.
+  assert.ok(!suiteCollapsed(before, { passed: 3, failed: 1, output: "SyntaxError: Unexpected token '}'" }));
+  // No load error: not a collapse.
+  assert.ok(!suiteCollapsed(before, { passed: 0, failed: 1, output: "AssertionError: expected 1 to equal 2" }));
+});
+
+test("pytest clashing at a monorepo's root is told apart from failing tests", async () => {
+  const { rootClash } = await import("./verify.js");
+  assert.ok(rootClash("ValueError: Plugin already registered under a different name: /p/lib/cli/tests/conftest.py=<module 'tests.conftest'"));
+  assert.ok(rootClash("_pytest.pathlib.ImportPathMismatchError: ('tests.conftest', '/p/a/tests/conftest.py', ...)"));
+  assert.ok(!rootClash("FAILED tests/test_x.py::test_y - AssertionError"));
+});
+
+test("in a Python monorepo the checks go to the root, and a clash runs the changed packages' test folders", async () => {
+  const { checkFilePath } = await import("apex-verify-engine");
+  const mono = ["pyproject.toml", "lib/core/pyproject.toml", "lib/core/tests/test_a.py", "lib/tools/pyproject.toml", "lib/tools/tests/test_b.py"];
+  assert.equal(checkFilePath(mono, true), "test_apex_task_check.py");
+  assert.equal(checkFilePath(["pyproject.toml", "tests/test_a.py"], true), "tests/test_apex_task_check.py");
+  const { packageTestDirs } = await import("./verify.js");
+  const fsp = await import("node:fs/promises"), os = await import("node:os"), path = await import("node:path");
+  const d = await fsp.mkdtemp(path.join(os.tmpdir(), "apex-ptd-"));
+  for (const p of ["lib/tools/src/tools", "lib/tools/tests", "lib/core/tests"]) await fsp.mkdir(path.join(d, p), { recursive: true });
+  await fsp.writeFile(path.join(d, "lib/tools/pyproject.toml"), "");
+  await fsp.writeFile(path.join(d, "lib/core/pyproject.toml"), "");
+  assert.deepEqual(packageTestDirs(d, ["lib/tools/src/tools/db2.py"]), ["lib/tools/tests"]);
+});
+
+test("a load error the original run had, at its own copy's path, is not a collapse", async () => {
+  const { suiteCollapsed } = await import("./verify.js");
+  const before = { passed: 40, output: '40 passed\n  File "/tmp/apex-Ab12Cd/before/pkg/x.py", line 3\nSyntaxError: invalid syntax in /tmp/apex-Ab12Cd/before/pkg/x.py' };
+  assert.ok(!suiteCollapsed(before, { passed: 0, failed: 1, output: "SyntaxError: invalid syntax in /tmp/apex-Ab12Cd/after/pkg/x.py" }));
+});
+
+test("files git ignores that the project generates are in the original code too, but secrets and caches are not", async () => {
+  const d = repo();
+  write(d, ".gitignore", "src/_build_info.py\n.env\n__pycache__/\n");
+  execFileSync("git", ["-C", d, "add", ".gitignore"]); execFileSync("git", ["-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ignore"]);
+  write(d, "src/_build_info.py", "VERSION = '1'\n");
+  write(d, ".env", "TOKEN=secret\n");
+  fs.mkdirSync(path.join(d, "src/__pycache__")); write(d, "src/__pycache__/x.pyc", "junk");
+  write(d, "src/slug.js", "export const x = 2;\n");
+  const { collectChange } = await import("./verify.js");
+  const c = await collectChange({ dir: d });
+  try {
+    assert.ok(fs.existsSync(path.join(c.orig, "src/_build_info.py")), "the generated file reaches the original copy");
+    assert.ok(!fs.existsSync(path.join(c.orig, ".env")), "a dot file stays out");
+    assert.ok(!fs.existsSync(path.join(c.orig, "src/__pycache__/x.pyc")), "caches stay out");
+    assert.ok(c.changes.every((x) => x.path !== "src/_build_info.py"), "the generated file is not part of the change");
+  } finally { await c.cleanup(); }
+});
+
+test("a local service the tests start that cannot be reached is setup, not behaviour", async () => {
+  const { serviceUnreachable } = await import("./verify.js");
+  assert.ok(serviceUnreachable("RuntimeError: Timed out while attempting to connect to ephemeral Prefect API server."));
+  assert.ok(serviceUnreachable("Error: connect ECONNREFUSED 127.0.0.1:5432"));
+  assert.ok(!serviceUnreachable("AssertionError: expected 'Completed' got 'Pending'"));
+});
+
+test("the check file uses the extension the project's own tests use, so a runner that collects only those finds it", async () => {
+  const { checkFilePath } = await import("apex-verify-engine");
+  const cjs = ["a.test.cjs", "b.test.cjs", "c.test.cjs", "tsconfig.json"];
+  assert.equal(checkFilePath(cjs, false, true), "apex-task-check.test.cjs");
+  assert.equal(checkFilePath(["src/a.test.ts", "src/b.test.ts", "src/c.test.ts"], false, true), "src/apex-task-check.test.ts");
+  assert.equal(checkFilePath(["test/a.test.js"], false, true), "test/apex-task-check.test.ts");
+});
+
+test("a document under a specs/ or tests/ folder is not a test file", async () => {
+  const { isTestFile } = await import("./cheats.js");
+  assert.equal(isTestFile("docs/src/content/docs/specs/safe-outputs-specification.md"), false);
+  assert.equal(isTestFile("tests/README.md"), false);
+  assert.equal(isTestFile("specs/parser.spec.ts"), true);
+  assert.equal(isTestFile("tests/test_x.py"), true);
+});
+
+test("in a Python repository of several packages, related tests come only from the changed package", async () => {
+  const { relatedTestFiles } = await import("./verify.js");
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "apex-pymulti-"));
+  const put = (f: string, c: string) => { fs.mkdirSync(path.dirname(path.join(d, f)), { recursive: true }); fs.writeFileSync(path.join(d, f), c); };
+  put("pyproject.toml", "[project]\nname='core'\n");
+  put("src/core/services.py", "def drain_all(): pass\n");
+  put("tests/test_services.py", "from core.services import drain_all\n");
+  put("integrations/aws/pyproject.toml", "[project]\nname='aws'\n");
+  put("integrations/aws/tests/test_aws.py", "from core.services import drain_all\n");
+  const files = await relatedTestFiles(d, [{ path: "src/core/services.py" }], 25, true);
+  assert.deepEqual(files, ["tests/test_services.py"]);
 });

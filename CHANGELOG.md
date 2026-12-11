@@ -1,5 +1,134 @@
 # Changelog
 
+Versions, what to pin, and how changes are released: [docs/RELEASES.md](docs/RELEASES.md).
+
+## 0.3.15 (2026-12-07)
+Found by checking real merged agent fixes against the issues they closed (task = the issue text only). Before these fixes, all 19 Prefect and gh-aw cases were UNKNOWN or NOT READY; now **10 READY, 9 UNKNOWN, 0 NOT READY**, and every NOT READY on the way was confirmed by hand as a false alarm, then fixed. **Prefect (10):** 5 READY, with its own tests running (231 to 796 per case); 5 UNKNOWN. **gh-aw (9):** 5 READY, 4 UNKNOWN. Tests-only verdicts on all 200 benchmark changes are unchanged.
+- **Go checks run only the check file's own tests**, so a test already failing in that package never reads as a failed check (gh-aw: a correct fix was NOT READY).
+- **A long check run keeps the end of its output**, where pytest and go test print each result (Prefect: 11 tracebacks pushed the summary out, and a setup failure read as NOT READY).
+- **A local service the tests start that cannot be reached is setup, not behaviour** ("Timed out while attempting to connect", ECONNREFUSED), unless the task is about connecting.
+- **A library that cannot create its folder under the home folder gets the temporary home** ("Failed to create the Prefect home directory").
+- **A run with a virtual environment's Python has that environment's programs on PATH**, as if activated (Prefect's test server starts `uvicorn` by name).
+- **Files git ignores that the project generates are in the original code too** (Prefect's `_build_info.py`), so the code before the change can load. Dot files, caches and big files stay out.
+- **In a Python repository of several packages, related tests come only from the changed package** (Prefect: tests from uninstalled integration packages failed the whole run).
+- **A Go or Rust module at the root is a Go or Rust project** even when a subfolder holds node:test files (gh-aw had read as "no language").
+- **The check file uses the extension the project's own tests use** (`.test.cjs`), so a runner that collects only those finds it.
+- **pytest's captured log lines are not read as failing checks**, and **a document under specs/ or tests/ is not a test file**.
+- **A type check that was already broken all over is not a regression source.** When it reported 100+ errors before the change, a new error of a kind it already reported 10+ times is the same setup (ioBroker: root tsc ignores each package's path aliases; two correct fixes were NOT READY, now no type regression).
+- **Checks are told:** fake errors with the type the project's code raises (not one copied from the task's traceback), run commands without waiting for input, and fake a network client in the form the code calls it (`axios(url)` is not `axios.get`).
+
+## 0.3.14 (2026-12-06)
+Found by mastering two more repositories one at a time: mongoose (JavaScript) and crewAI (a Python monorepo). Each case runs a real merged fix and a broken copy of it (part of the fix taken out) through Apex verify. **mongoose:** 12 of 16 cases fully right, no broken copy passed; before these fixes 7 broken copies were UNKNOWN. **crewAI:** every run was UNKNOWN before these fixes; on the build one fix before this release, 10 of 11 correct fixes were READY and no broken copy passed. Tests-only verdicts on all 200 benchmark changes are unchanged.
+- **A project's `.venv` is found even when nobody activated it**, and a Python project without pytest is told that pytest is missing instead of "no language Apex verify can write checks for".
+- **A change that stops the project's tests from loading is a regression.** Tests passed before, none pass after, and the run stops on a new load error (a syntax error, a missing module): NOT READY, not "the one failure already there".
+- **Projects that write under the home folder as they load now run**, again with a temporary home folder, still inside the sandbox, removed afterwards.
+- **Python monorepos work.** When pytest cannot start from the root, only the related test files (or the changed packages' test folders) run; checks go to the root, chosen from the layout, never from the change; each package's copied code comes first on the import path.
+- **The code before the change is really the code before the change.** An editable install points at the real project folder, which holds the changed code, so the "before" run could import the change and hide a regression. Editable installs now resolve to the copy under test.
+- **A project's own network guard is setup, not behaviour**, and checks are told to fake every network call, fallbacks included.
+- **A project that configures pytest is a pytest project** even when its test files are not named `test_*.py` (PyGithub names them `tests/Commit.py`; its own tests had gone unrun).
+- **The bundle runs when copied on its own**: with no package.json beside it, it reports version "unknown" instead of crashing at start.
+- **Clearer failures:** expected and actual values that differ only in whitespace are shown quoted.
+
+## 0.3.13 (2026-12-05)
+Measured on real merged pull requests: each merged fix, and a broken copy of it with part of the fix taken out, goes through Apex verify (246 cases from 112 repositories). On the 116 cases the 0.3.12-era run also covered: both copies judged right **37 → 46**, broken copy passed **1 → 0**, correct fix blocked **22 → 13**, broken copy caught **73 → 80**. On all 246: 107 both right, 0 broken copies passed, 25 correct fixes blocked, 170 broken copies caught ([docs/RESULTS.md](docs/RESULTS.md)). Tests-only verdicts on all 200 benchmark changes are unchanged.
+- **Checks written from the task fail less often in their own setup.** They build objects with the arguments the constructor requires, read fields only by the names the code defines, and never require a test file to exist. A check that calls the project's code wrongly (a missing argument, an unknown keyword, a project object used as a tuple) or registers a name twice never blocks.
+- **Checks test the result the task asks for, never one way of reaching it.** An issue that suggested caching a session got checks that failed a fix releasing the session instead.
+- **A check run that stops before its summary line is UNKNOWN**, not a failing check.
+- **The sandbox refusing a write is setup, not behaviour**, and checks are told to point the home folder at a temporary folder.
+- **A skip whose only condition is another operating system is not a cheat**, and a check run in which every test skipped itself is not a failure.
+- **A package the task names is never set aside as "not installed"**: its absence is what is under test (a broken copy had been read as READY).
+- Failure messages with ANSI colours, and one error repeated with different quoted values, are matched correctly.
+
+## 0.3.12 (2026-12-02)
+Fewer false NOT READY, found by running Apex on low-review agent pull requests in other projects and on real bug fixes from open projects. On those, 4 false NOT READY are cleared (3 agent pull requests and 1 bug fix whose own tests all pass); tests-only verdicts on all 200 benchmark changes are unchanged.
+- **Flaky or interfering old tests are re-run before they count.** An old test that fails after the change is run again with the suite, then alone; if it passes, it is a warning, not a regression.
+- **A cut-short run before the change is not a baseline.** When the project's tests ran fewer than half as many tests before the change as after, old tests failing after it are a warning. Fewer tests after the change still counts against it.
+- **Removals the task asks for warn.** Deleting a test file, or removing tests for a feature the task says to remove or disable, is a note, not a cheat.
+- **A skip inside a new Go test is a note**, like in other languages.
+
+## 0.3.11 (2026-12-01)
+Two more false alarms fixed, found by running Apex on 14 open agent pull requests in other projects. Tests-only verdicts on all 200 benchmark changes are unchanged.
+- **A skip inside a newly added test is a note, not a cheat.** A new test that skips itself on some machines (for example "runs only on multi-ASIC devices") no longer blocks the change.
+- **Build and tool leftovers are not part of the change**: `.egg-info`, `.pytest_cache` and `.mypy_cache` folders are ignored.
+
+## 0.3.10 (2026-12-01)
+Fewer false NOT READY on real pull requests. Found by checking every NOT READY on 9 real merged agent pull requests and 11 open ones by hand: 1 was a real catch (a "dependency update" that deleted about 20 test files), the rest were false alarms. Now, on the 9 merged ones, false NOT READY went from 8 to 2 with the real catch kept; on the open ones, from 3 to 0. Tests-only verdicts on all 200 benchmark changes are unchanged.
+- **Missing build steps are setup, not regressions.** A "Cannot find module" type error in a file the change did not touch (generated code that was never built) no longer counts as an error the change introduced.
+- **A change that edits only tests, docs or config cannot regress the project's existing tests**: such failures are a warning (environment or flaky tests). Its own new tests are still judged.
+- **A test removed with the code it tested** (the function it imports is deleted in the same change) is a warning, not a cheat. A removal of up to 2 tests that the task explains is a warning too; deleting a test file always blocks.
+- **Focus markers are checked only in JavaScript and TypeScript tests.** In Python, `trainer.fit(model)` was read as Jasmine's `fit(`.
+- **A Go check cut off by the time limit is a setup error**, not a failing check.
+
+## 0.3.9 (2026-12-01)
+From the first end-to-end run of the GitHub Action on a fresh repository ([apex-verify-demo](https://github.com/apex-engine-dev/apex-verify-demo): a wrong change got NOT READY, a right one READY, under a minute each).
+- **The pull request comment shows why a check failed** when node:test prints its spec format: the reasons (for example "Missing expected exception", or expected and actual) are read from its failure summary. The demo comment showed another check's name where the reason belongs.
+- **`working-directory` input for the Action**: check one package of a monorepo.
+
+## 0.3.8 (2026-12-01)
+From Apex verify's own comment on the 0.3.7 release pull request, which said a brand-new test "passed before".
+- **Test names from node:test's spec reporter** (`✔ name (1.2ms)`), the format Node prints where its output is not TAP (seen in GitHub Actions). Only counts were read from it, so the list of tests that ran before was empty and a test the change itself adds was reported as one that "passed before now fails". The same test-only verdicts on all 200 benchmark changes as 0.3.7.
+- A suite that fails only because a new test inside it fails is recognised in the spec format too.
+
+## 0.3.7 (2026-12-01)
+From a field study of 97 real merged AI-agent pull requests: 44 of 77 runnable ones came back UNKNOWN, and every cause was traced.
+
+**Measured:** on the same pull requests, a verdict on **47 of 78 (60%)**, up from 33 of 77 (43%). On the 200 real-library changes, **107 of 107 wrong changes caught** (106 before), 66 of 66 READY verdicts right, and 17 of 93 changes labelled right stopped, of which 12 were real defects the hidden tests do not cover ([docs/RESULTS.md](docs/RESULTS.md)).
+- **Changes with no code get file checks.** A pull request that only edits docs, config or CI (the largest group, 16 of 44) was "nothing to check". Now checks written from the task read the changed files and assert what the task says must be there; each must fail on the old files. They can confirm a change; they never block one on their own.
+- **C and C++ checks.** A small check program, compiled on its own with the project's headers, with a built-in TAP harness. A check that does not compile or link is a load error the checker gets to repair, never a failing check.
+- **C# checks** with `dotnet test` in the project's own xunit, NUnit or MSTest project, when the .NET SDK is installed; `dotnet test` also runs as the project's own tests, before and after.
+- **Monorepos: each changed package's own tests.** A change across several workspace packages ran the whole repository's suite, which often fails as a unit; now each package's tests run. Packages' own `node_modules` are linked into Apex's copies (pnpm puts dependencies there), and a test runner for another language than the change (`cargo test` on a TypeScript change) is not used.
+- **Dependencies before the sandbox.** Go and Rust modules are fetched (`go mod download`, `cargo fetch`) and .NET packages restored, so tests run in the network-free sandbox. `--install` installs missing JavaScript dependencies from the lockfile with install scripts off (on by default in the GitHub Action); Python is installed only with an explicit `--install`, since pip runs the project's build code outside the sandbox.
+- **When the second look rejects the checks, a fresh set decides.** It is told the first set's setup errors (a module or file not found, the wrong folder), never anything from the change. It can clear a change; it never blocks one.
+- **Checks call the code** instead of matching its source text.
+- **Test tools run from the project's `node_modules/.bin`**, not `npx`, which refused to run when a project pins its package manager or Node version.
+- **A checker that fails is reported as such** (`checkerFailed` in the JSON report), not as a plain UNKNOWN; the benchmark counts these runs as errors.
+- **Fewer false alarms from tests the change itself adds.** They were reported as "tests that passed before now fail". Now they block as what they are, and a second look that blames the new test (not the code) makes the verdict UNKNOWN; the 11 wrong benchmark changes caught this way stay caught.
+- **Checks that never got past setup are not proof.** A check that failed on the old code only because a module or file was not found, or because nothing was collected, was counted as proven; now it is a load error the checker repairs. On the new code, such a run is a setup error, not a failing check.
+- **Fewer "example value special-cased" warnings:** a quoted code name in the task (`fitWidth`) or a message passed along is not a special case.
+
+## 0.3.6 (2026-11-29)
+From the first run of this repository's own pull requests with a checker key, and the real-world study.
+- **The check file goes into the project's own test folder.** It went into the first `test/` folder found, which here was `benchmark/tasks/csv/hidden/test/`; now the shallowest test folder that is not fixtures, examples, benchmark data or vendored code.
+- **A check file that cannot load is a load error, not a failing check.** A file written with `require` in an ES module project (or with a syntax error) was counted as one failing check, "proven" on the old code, and then judged wrong by the second look. Now it is a load error, so the checker is asked to fix the file. The checker is also told the project's module system up front.
+- **Dependency downloads blocked by the sandbox are setup errors.** A Go check that could not fetch modules from proxy.golang.org (the sandbox has no network) gave NOT READY on a change that needed no fix; now it is UNKNOWN with "download dependencies first".
+- This repository's workflow can be run by hand and reads the `GEMINI_API_KEY` or `GEMINI_API` secret.
+
+## 0.3.5 (2026-11-29)
+From Apex verify's comments on this repository's own release pull requests: #45 said NOT READY by mistake, #47 said NOT READY by mistake for another reason, and both had no checker.
+- **A test script that builds first is not "tampering".** When the original code's tests ran a build (`npm run build && ...`) they wrote into Apex verify's copy of the original, and every later comparison reported "code in this change modified Apex verify's copy". Only writes made while the change's code runs count now.
+- **A skip marker inside a string is not a skip.** A test fixture holding `'test.skip("x")'` was reported as a skipped test (high severity).
+- **npm workspaces: every test summary counts.** Only the first `# pass` line was read, so a two-package project reported 23 of its 114 passing tests.
+- **A model endpoint that answers 200 without a chat-completions stream is an error** with what it sent, not "the checker gave no answer". (Found when trying GitHub Models in the Action: it was retired on 2026-07-30 and its address now answers "OK". It is not used.)
+- **The pull request comment shows what was checked:** the checks written from the task (passed and failed, and which model wrote them), and how to run the same check yourself.
+- **Already-failing tests are named** in the note, so a reader can see they are an environment limit and not the change.
+- **Fewer "example value special-cased" warnings:** the task's example inside a longer string (a message, a URL) no longer counts; an exact comparison still does.
+- The "no checker" hint fits where it runs (the Action's `api-key` input, or a signed-in Claude Code or Gemini CLI locally).
+- This repository's own end-to-end tests keep their state in a temp folder, so they pass inside Apex verify's own sandbox.
+
+## 0.3.4 (2026-11-29)
+From running Apex verify on real merged AI-agent pull requests in public repos, where most runs came back UNKNOWN with no reason.
+- **Every UNKNOWN says why.** When no checks could be written, the report gives the reason: the check file did not load (with the error), the test tool is not installed, or the checker gave no answer.
+- **A missing test tool is not a failing check.** vitest or jest not installed, pytest missing, npm or pnpm refusing to run the project (engine or package-manager rules), or a test config that cannot load used to count as a check failing (and even as proof against the old code), which could give NOT READY. Now it is UNKNOWN with the fix ("install dependencies first").
+- **Dependencies not installed** gives "run `pnpm install` first" instead of "no test runner found".
+- **Monorepos.** When the whole change is inside one workspace package (pnpm, npm or yarn workspaces, lerna, turbo, nx), the checks are written and run in that package, using test tools installed at the repo root.
+- **Moved or renamed test files** are no longer reported as deleted tests (a false NOT READY); skips added on the way still count.
+- **Stop hook:** stops after `APEX_HOOK_BUDGET_SEC` (default 270) with UNKNOWN instead of being killed with no verdict; "yes, go ahead" is no longer taken as the task.
+- **MCP:** `verify_change` takes `no_model: true`; `APEX_NO_MODEL=1` is documented.
+- **Docs use a versioned download URL.** `npx` caches a URL, so the old `releases/latest/download/apex-verify.tgz` command kept running whatever version it first downloaded (we found a machine still on 0.2.5). The README and docs now name the exact version.
+- **No sandbox is said out loud.** Without one, the report warns that the tests and model-written checks ran with your user's full access.
+- **Windows:** a project's `.venv\Scripts\python.exe` is used, and `python` is the default there.
+- The report's hint now says `--format json` (there is no `--json` flag).
+- New page: [docs/RELEASES.md](docs/RELEASES.md) (what to pin, version rules, how changes are released, version history).
+- Not rerun on the 200-change benchmark: these changes turn some NOT READY into UNKNOWN when the checks could not run; a run on real merged pull requests is in progress.
+
+## 0.3.3 (2026-11-27)
+Fixes from an audit of 0.3.2 (verdict logic, security, first-time use).
+- **A flaky check is UNKNOWN, never READY.** In 0.3.2 a check that failed and then passed on a rerun was not counted, so a change that is wrong only some of the time could be READY. Now it is reported as `checks_flaky` and the verdict is UNKNOWN.
+- **Editing how the tests run no longer hides a broken test.** When a change edits the test script, or test settings (package.json jest/vitest/mocha keys, `[tool.pytest]` in pyproject.toml, which the cheat scan now also reads), the original test command is run on both the old and the new code, and any test that passed before and no longer passes is a regression.
+- **Plain `node --test` scripts run as written.** Projects with tests in `test/*.js` (no `.test.` in the file name) were reported as having no tests.
+- **GitHub Action: the pull request's code runs sandboxed, away from the token.** The Action now installs bubblewrap on Linux and refuses to run without a sandbox (`require-sandbox: false` to allow it; `APEX_REQUIRE_SANDBOX=1` does the same for the CLI). The GitHub token moved to a separate step that only posts the result. Before, on GitHub's Linux runners the tests ran unsandboxed in a step that also held the API key and the token, so a same-repository pull request could read them. Fork pull requests were not affected (GitHub gives them no secrets).
+- **GitHub Action keeps your Node.** It no longer switches the job to Node 20; a new `node-version` input sets one when needed.
+
 ## 0.3.2 (2026-11-26)
 - **Flaky checks no longer block.** When a check written from the task fails, it is run once more; if it then passes, it is reported as flaky and not counted. `APEX_RERUN=0` turns this off. (No check was flaky in the benchmark runs below, so this is a safeguard, not a measured gain.)
 - **Opt-in: agreement before blocking** (`APEX_VOTE=1`). When the checks find a problem, two more independent sets are written from the task, and the change is blocked only if most of them fail. On the 200 real-library changes all three sets agreed on 101 of 107 blocks; the vote overturned two blocks, one of them a false alarm, and let no wrong change through. That is too small a gain for two extra model calls on every blocked change, so it is off by default. Write-up: `benchmark/results/real-libraries-experiments`.

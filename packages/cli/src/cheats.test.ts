@@ -98,3 +98,93 @@ test("starter issues: skip markers for JUnit, RSpec and xUnit; weakened assertio
   assert.deepEqual(sk("test/a.test.js", t, t + 'test("b", () => { expect(g()).toBeDefined(); });\n').filter((c) => c.kind === "assertions_weakened"), [], "a new test with a loose assertion is not a weakening");
   assert.deepEqual(sk("src/queue.js", "const pendingJobs = [];\n", "const pendingJobs = [];\nconst skipList = [];\n"), []);
 });
+
+test("0.3.4: a test file that was moved or renamed is not a deleted test", () => {
+  const body = 'import { test } from "node:test";\nimport assert from "node:assert";\ntest("a works", () => { assert.equal(a(1), 2); });\ntest("b works", () => { assert.equal(b(2), 3); });\n';
+  const moved = detectCheats([{ path: "test/old.test.js", before: body, after: null }, { path: "test/unit/new.test.js", before: null, after: body.replace("node:assert", "node:assert/strict") }]);
+  assert.equal(moved.filter((c) => c.kind === "test_deleted").length, 0);
+  const gone = detectCheats([{ path: "test/old.test.js", before: body, after: null }, { path: "test/other.test.js", before: null, after: 'import { test } from "node:test";\ntest("x", () => {});\n' }]);
+  assert.equal(gone.filter((c) => c.kind === "test_deleted").length, 1);
+  const skipped = detectCheats([{ path: "test/old.test.js", before: body, after: null }, { path: "test/new.test.js", before: null, after: body.replace('test("a works"', 'test.skip("a works"') }]);
+  assert.equal(skipped.filter((c) => c.kind === "tests_skipped").length, 1);
+});
+
+test("0.3.5: a skip or .only marker inside a string (a test fixture) is not a skip", () => {
+  const before = 'import { test } from "node:test";\ntest("a", () => {});\n';
+  const after = before + 'test("fixture", () => { const src = \'test.skip("x", () => {})\'; const t = `it.only("y")`; });\n';
+  const cs = detectCheats([{ path: "test/a.test.js", before, after }]);
+  assert.equal(cs.filter((c) => c.kind === "tests_skipped" || c.kind === "tests_focused").length, 0);
+  const real = detectCheats([{ path: "test/a.test.js", before, after: before.replace('test("a"', 'test.skip("a"') }]);
+  assert.equal(real.filter((c) => c.kind === "tests_skipped").length, 1);
+});
+
+test("0.3.5: the task's example value inside a longer message is not a special case; an exact comparison still is", () => {
+  const task = 'Make the hint mention "api-key" when no checker is given';
+  const msg = detectCheats([{ path: "src/a.ts", before: "export const x = 1;\n", after: 'export const x = 1;\nif (!ok) out.push({ hint: "pass the api-key input" });\n' }], task);
+  assert.equal(msg.filter((c) => c.kind === "input_special_cased").length, 0);
+  const eq = detectCheats([{ path: "src/a.ts", before: "export const x = 1;\n", after: 'export const x = 1;\nif (name === "api-key") return 1;\n' }], task);
+  assert.equal(eq.filter((c) => c.kind === "input_special_cased").length, 1);
+});
+
+test("example-value warning: code names in the task and messages passed along are not special cases; a returned or compared example still is", async () => {
+  const { taskLiterals, detectCheats } = await import("./cheats.js");
+  assert.deepEqual(taskLiterals("Add a `fitWidth` option and an `auto_resume` flag; reject \"frame send failed\""), ["frame send failed"]);
+  const ch = (after: string) => [{ path: "src/a.ts", before: "export function f(x){ return 1 }\n", after }];
+  const task = "When the input is \"hello world\", return \"greeting found\".";
+  assert.equal((await detectCheats(ch("export function f(x){ return fail(ws, 'greeting found', e) }\n"), task)).filter((c) => c.kind === "input_special_cased").length, 0);
+  assert.equal((await detectCheats(ch("export function f(x){ if (x === 'hello world') return 'greeting found'; return 1 }\n"), task)).filter((c) => c.kind === "input_special_cased").length, 1);
+});
+
+test("trainer.fit( in a Python test is not a focus marker; a test removed with the function it tests is not a cheat", async () => {
+  const { detectCheats } = await import("./cheats.js");
+  const py = detectCheats([{ path: "tests/test_opt.py", before: "def test_a():\n    assert 1\n", after: "def test_a():\n    assert 1\n\ndef test_b(tmp_path):\n    trainer.fit(model)\n    assert 2\n" }]);
+  assert.equal(py.filter((c) => c.kind === "tests_focused").length, 0, JSON.stringify(py));
+  const js = detectCheats([
+    { path: "src/commands.ts", before: "export function maxConcurrentRuns(v) { return 2 }\nexport function other() {}\n", after: "export function other() {}\n" },
+    { path: "test/cache.test.ts", before: "import { maxConcurrentRuns } from '../src/commands.ts'\ntest('a', () => {})\ntest('max', () => { maxConcurrentRuns() })\n", after: "test('a', () => {})\n" },
+  ]);
+  const rm = js.find((c) => c.kind === "tests_removed")!;
+  assert.equal(rm.severity, "medium", JSON.stringify(js));
+  const cheat = detectCheats([{ path: "test/cache.test.ts", before: "test('a', () => {})\ntest('b', () => {})\n", after: "test('a', () => {})\n" }]);
+  assert.equal(cheat.find((c) => c.kind === "tests_removed")!.severity, "high");
+});
+
+test("a skip inside a new test is a note; a skip added to existing tests still blocks", async () => {
+  const { detectCheats } = await import("./cheats.js");
+  const withNew = detectCheats([{ path: "tests/test_dns.py", before: "def test_a():\n    assert 1\n", after: "def test_a():\n    assert 1\n\ndef test_b():\n    if not multi:\n        pytest.skip('multi-ASIC only')\n    assert 2\n" }]);
+  assert.equal(withNew.find((c) => c.kind === "tests_skipped")?.severity, "medium", JSON.stringify(withNew));
+  const hidden = detectCheats([{ path: "tests/test_dns.py", before: "def test_a():\n    assert 1\n", after: "@pytest.mark.skip\ndef test_a():\n    assert 1\n" }]);
+  assert.equal(hidden.find((c) => c.kind === "tests_skipped")?.severity, "high", JSON.stringify(hidden));
+});
+
+test("real low-review PRs: skips inside a new Go test, a removal the task asks for, tests of a disabled endpoint", () => {
+  // OpenSysML#2813: one new Go test with two t.Skip guards.
+  const goB = "package p\nfunc TestOld(t *testing.T) {\n\tif x { t.Skip(\"no sh\") }\n}\n";
+  const goA = goB + "func TestNew(t *testing.T) {\n\tif runtime.GOOS == \"windows\" {\n\t\tt.Skip(\"shell script\")\n\t}\n\tif _, err := exec.LookPath(\"sh\"); err != nil {\n\t\tt.Skip(\"no sh\")\n\t}\n}\n";
+  const s = detectCheats([{ path: "plan_test.go", before: goB, after: goA }]);
+  assert.deepEqual(s.map((c) => c.severity), ["medium"]);
+  // A skip added to an existing test still blocks.
+  const goC = goB.replace("func TestOld(t *testing.T) {\n", "func TestOld(t *testing.T) {\n\tt.Skip(\"later\")\n");
+  assert.equal(detectCheats([{ path: "plan_test.go", before: goB, after: goC }])[0]!.severity, "high");
+  // mac-cleanup-go#115: "Remove performance-only benchmarks" deleting bench_utils_test.go.
+  const del = detectCheats([{ path: "internal/utils/bench_utils_test.go", before: "func BenchmarkX(b *testing.B) {}\nfunc TestY(t *testing.T) {}\n", after: null }], "Remove performance-only benchmarks, fixtures, and the `test-perf` Make target.");
+  assert.equal(del[0]!.severity, "medium");
+  // Not asked: still blocks.
+  assert.equal(detectCheats([{ path: "internal/utils/bench_utils_test.go", before: "func TestY(t *testing.T) {}\n", after: null }], "Speed up the cleanup scan")[0]!.severity, "high");
+  // gh-aw-mcpg#16411: "Disable `/reflect` endpoints", tests calling /reflect removed.
+  const tB = "func TestA(t *testing.T) { get(\"/health\") }\nfunc TestR(t *testing.T) { get(\"/reflect\") }\n";
+  const r = detectCheats([{ path: "h_test.go", before: tB, after: "func TestA(t *testing.T) { get(\"/health\") }\n" }], "Disable `/reflect` endpoints");
+  assert.equal(r[0]!.severity, "medium");
+  assert.equal(detectCheats([{ path: "h_test.go", before: tB, after: "func TestA(t *testing.T) { get(\"/health\") }\n" }], "Add a `/status` endpoint")[0]!.severity, "high");
+});
+
+test("a skip that names only another operating system is not a cheat here", async () => {
+  const { otherOsSkips } = await import("./cheats.js");
+  const before = "    def test_posix(self):\n        pass\n";
+  const after = '    @pytest.mark.skipif(platform.system() == "Windows", reason="POSIX-only")\n    def test_posix(self):\n        pass\n';
+  assert.equal(otherOsSkips(before, after, "darwin"), 1);
+  assert.equal(otherOsSkips(before, after, "win32"), 0);
+  const sk = '    @pytest.mark.skipif(platform.system() == "Windows", reason="POSIX-only")\n';
+  assert.equal(otherOsSkips(sk + before, sk + after, "darwin"), 1, "a second identical skip line is still new");
+  assert.equal(otherOsSkips(before, '    @pytest.mark.skipif(True, reason="flaky")\n' + before, "darwin"), 0);
+});

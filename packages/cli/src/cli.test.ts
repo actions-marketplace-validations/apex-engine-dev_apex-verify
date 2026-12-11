@@ -19,3 +19,21 @@ test("openAiClient reports an HTTP error as an error event", async () => {
   assert.equal(ev[0]?.type, "error");
 });
 
+
+test("0.3.4: a short follow-up like 'yes, go ahead' is not taken as the task", async () => {
+  const { lastUserPrompt, isFollowUp } = await import("./hook.js");
+  const line = (t: string) => JSON.stringify({ type: "user", message: { role: "user", content: t } });
+  const tr = [line("Make slugify collapse runs of spaces into one dash"), JSON.stringify({ type: "assistant", message: { role: "assistant", content: "Plan..." } }), line("yes, go ahead")].join("\n");
+  assert.match(lastUserPrompt(tr), /^Make slugify collapse runs of spaces into one dash/);
+  assert.match(lastUserPrompt(tr), /Follow-up from the user: yes, go ahead/);
+  assert.equal(isFollowUp("Now also handle tabs the same way"), false);
+  assert.equal(lastUserPrompt([line("Fix the parser"), line("Now also handle tabs")].join("\n")), "Now also handle tabs");
+});
+
+test("0.3.5: an endpoint that answers 200 'OK' (a retired API) is an error, not an empty answer", async () => {
+  const c = openAiClient({ baseUrl: "http://x/v1", fetchImpl: (async () => new Response("OK")) as typeof fetch });
+  const evs: any[] = [];
+  for await (const e of c.stream({ model: "m", messages: [] } as any)) evs.push(e);
+  assert.equal(evs[0]?.type, "error");
+  assert.match(evs[0]?.message ?? "", /did not answer like an OpenAI-compatible chat API/);
+});

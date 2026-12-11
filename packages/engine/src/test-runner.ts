@@ -1,6 +1,6 @@
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { inWindowsSandbox, winSandboxSpec, WIN_PREFIX } from "./sandbox-windows.js";
-import { constants as fsConstants, existsSync, mkdirSync, promises as fs, realpathSync } from "node:fs";
+import { constants as fsConstants, existsSync, lstatSync, mkdirSync, promises as fs, readdirSync, realpathSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -11,7 +11,7 @@ import path from "node:path";
  */
 
 export interface TestRunner {
-  kind: "node" | "npm" | "pytest" | "go" | "cargo" | "make" | "custom";
+  kind: "node" | "npm" | "pytest" | "go" | "cargo" | "make" | "cc" | "dotnet" | "custom";
   command: string[];
   /** Seconds one run may take before it counts as failed. */
   timeoutSec: number;
@@ -51,6 +51,25 @@ async function canRun(cmd: string, args: string[]): Promise<boolean> {
  * `native` says the project's own tests run with that same runner (node:test or pytest), so its test files can be
  * run one by one this way too; false for jest, vitest or mocha behind `npm test`.
  */
+/** Folders a cache folder's direct entries link to, outside the home folder (moved caches); never a private folder. */
+export function linkedCaches(roots: string[], home: string): string[] {
+  const out = new Set<string>();
+  for (const r of roots) {
+    let names: string[] = [];
+    try { names = readdirSync(r); } catch { continue; }
+    for (const n of names) {
+      const p = path.join(r, n);
+      try {
+        if (!lstatSync(p).isSymbolicLink()) continue;
+        const t = realpathSync(p);
+        if (!statSync(t).isDirectory() || t === "/" || (home && (t === home || t.startsWith(home + path.sep)))) continue;
+        out.add(t);
+      } catch { /* a broken link */ }
+    }
+  }
+  return [...out];
+}
+
 export function checkCommand(testCommand: string[], file: string): { run: string[]; py: boolean; native: boolean } | null {
   const joined = testCommand.join(" ");
   if (/\bpytest\b/.test(joined)) {
@@ -62,7 +81,7 @@ export function checkCommand(testCommand: string[], file: string): { run: string
   return null;
 }
 
-export type Framework = "vitest" | "jest" | "cargo" | "go";
+export type Framework = "vitest" | "jest" | "cargo" | "go" | "cc" | "dotnet";
 /** The project's own JavaScript test framework when it is Vitest or Jest (from package.json), else null: node:test and pytest need no help. */
 export async function detectFramework(root: string): Promise<Framework | null> {
   try {
@@ -74,7 +93,68 @@ export async function detectFramework(root: string): Promise<Framework | null> {
   } catch { /* no package.json */ }
   if (await fs.access(path.join(root, "Cargo.toml")).then(() => true, () => false)) return "cargo";
   if (await fs.access(path.join(root, "go.mod")).then(() => true, () => false)) return "go";
+  if (await dotnetTestProject(root)) return "dotnet";
+  if (await cLanguage(root)) return "cc";
   return null;
+}
+
+/** "c" or "cpp" when the project is C or C++ (sources near the top, a build file at the root) and a compiler is here; else null. */
+export async function cLanguage(root: string): Promise<"c" | "cpp" | null> {
+  const top = await fs.readdir(root).catch(() => [] as string[]);
+  if (!top.some((n) => /^(CMakeLists\.txt|Makefile|makefile|meson\.build|configure(\.ac)?|SConstruct|BUILD(\.bazel)?)$/.test(n))) return null;
+  let c = 0, cpp = 0;
+  const walk = async (d: string, depth: number): Promise<void> => {
+    if (depth > 3 || c + cpp > 400) return;
+    for (const e of await fs.readdir(path.join(root, d), { withFileTypes: true }).catch(() => [])) {
+      if (e.name.startsWith(".") || /^(node_modules|build|out|third_party|vendor|external|deps)$/.test(e.name)) continue;
+      const r = path.join(d, e.name);
+      if (e.isDirectory()) await walk(r, depth + 1);
+      else if (/\.(cc|cpp|cxx|hpp|hh|hxx)$/.test(e.name)) cpp++;
+      else if (/\.[ch]$/.test(e.name)) c++;
+    }
+  };
+  await walk("", 0);
+  if (!c && !cpp) return null;
+  const lang = cpp > 0 ? "cpp" : "c";
+  return (await canRun(lang === "cpp" ? "c++" : "cc", ["--version"])) ? lang : null;
+}
+
+/** The project's .NET test project (a .csproj that references xunit, NUnit or MSTest), relative to the root, when the dotnet SDK is here. */
+export async function dotnetTestProject(root: string): Promise<string | null> {
+  const found: string[] = [];
+  const walk = async (d: string, depth: number): Promise<void> => {
+    if (depth > 4 || found.length) return;
+    for (const e of await fs.readdir(path.join(root, d), { withFileTypes: true }).catch(() => [])) {
+      if (e.name.startsWith(".") || /^(node_modules|bin|obj|artifacts)$/.test(e.name)) continue;
+      const r = path.join(d, e.name);
+      if (e.isDirectory()) await walk(r, depth + 1);
+      else if (e.name.endsWith(".csproj") && /xunit|nunit|MSTest/i.test(await fs.readFile(path.join(root, r), "utf8").catch(() => ""))) { found.push(r); return; }
+    }
+  };
+  await walk("", 0);
+  if (!found.length || !(await canRun("dotnet", ["--version"]))) return null;
+  return found[0]!.split(path.sep).join("/");
+}
+
+/** A minimal TAP harness put in front of a C or C++ check file: check(name, condition) and apex_done(). */
+export const CC_HARNESS = `#include <stdio.h>
+static int apex_n = 0, apex_bad = 0;
+static void check(const char *name, int ok) { apex_n++; if (!ok) apex_bad++; printf("%sok %d - %s\\n", ok ? "" : "not ", apex_n, name); fflush(stdout); }
+static int apex_done(void) { printf("1..%d\\n# pass %d\\n# fail %d\\n", apex_n, apex_n - apex_bad, apex_bad); return apex_bad ? 1 : 0; }
+#line 1
+`;
+
+/** dotnet test's console lines ("  Passed Ns.Class.Method [3 ms]", "  Failed ...") as TAP lines. */
+export function dotnetToTap(output: string): string {
+  const lines: string[] = []; let n = 0, pass = 0, fail = 0;
+  const plain = output.replace(/\x1b\[[0-9;]*m/g, "");
+  for (const m of plain.matchAll(/^\s*(Passed|Failed)\s+(\S+?)(?:\s+\[[^\]]*\])?\s*$/gm)) {
+    n++; const ok = m[1] === "Passed"; if (ok) pass++; else fail++;
+    lines.push(`${ok ? "" : "not "}ok ${n} - ${m[2]!.replace(/^.*ApexTaskCheck\./, "")}`);
+    if (!ok) { const after = plain.slice((m.index ?? 0) + m[0].length).split("\n").slice(1, 6).join("\n  "); lines.push(`  ---\n  ${after}\n  ...`); }
+  }
+  if (!n) return plain;
+  return `TAP version 13\n${lines.join("\n")}\n1..${n}\n# pass ${pass}\n# fail ${fail}\n`;
 }
 /** The Rust crate's name (for `use <name>::...` in an integration test), from Cargo.toml. */
 export async function cargoCrateName(root: string): Promise<string> {
@@ -126,6 +206,13 @@ export async function usesTypeScript(root: string): Promise<boolean> {
 export function frameworkCheckCommand(fw: Framework, file: string): string[] {
   if (fw === "go") { const d = path.posix.dirname(file); return ["go", "test", "-count=1", "-v", d === "." ? "." : "./" + d]; }
   if (fw === "cargo") return ["cargo", "test", "--test", path.posix.basename(file).replace(/\.rs$/, "")];
+  if (fw === "cc") {
+    // Every folder that holds a header goes on the include path; the check may #include a .c/.cpp source to reach its functions.
+    const cpp = /\.(cpp|cc)$/.test(file), out = file.replace(/\.[^.]+$/, "");
+    const inc = `$(find . -type f \\( -name '*.h' -o -name '*.hpp' -o -name '*.hh' \\) -not -path './.git/*' -not -path '*/node_modules/*' -not -path './build/*' 2>/dev/null | xargs -n1 dirname 2>/dev/null | sort -u | head -80 | sed 's/^/-I/')`;
+    return ["bash", "-c", `${cpp ? "c++ -std=c++17" : "cc -std=c11"} -w -I. ${inc} ${file} -o ${out} -lm && ./${out}`];
+  }
+  if (fw === "dotnet") return ["dotnet", "test", path.posix.dirname(file), "--nologo", "--filter", "FullyQualifiedName~ApexTaskCheck", "--logger", "console;verbosity=normal"];
   return fw === "vitest" ? ["npx", "--no-install", "vitest", "run", "--reporter=tap-flat", file] : ["npx", "--no-install", "jest", "--verbose", "--runTestsByPath", file];
 }
 /** libtest ("test name ... FAILED", panic text with left/right) as TAP lines, so check results are read the same way for every runner. */
@@ -164,6 +251,23 @@ export function jestToTap(output: string): string {
 
 const exists = (p: string) => fs.access(p).then(() => true, () => false);
 
+/** Scratch copies made by copyProject, each with the project it is a copy of. */
+export const copyOf = new Map<string, string>();
+/** The real project folder a copy (or a folder inside one) stands for, or the folder itself. */
+export function originOf(dir: string): string {
+  const d = path.resolve(dir);
+  for (const [copy, real] of copyOf) if (d === copy || d.startsWith(copy + path.sep)) return real + d.slice(copy.length);
+  return d;
+}
+/** The project's own virtual environment's Python: in the folder, or, for a scratch copy (which leaves .venv out), in
+ *  the real project, so a venv nobody activated is still found (measured: a plain project with pytest only in its
+ *  .venv read "no test runner found" and "no language Apex verify can write checks for"). */
+async function venvPython(root: string): Promise<string | null> {
+  const rel = [".venv/bin/python", "venv/bin/python", ".venv/Scripts/python.exe", "venv/Scripts/python.exe"];
+  for (const base of [...new Set([path.resolve(root), originOf(root)])]) for (const r of rel) if (await exists(path.join(base, r))) return path.join(base, r);
+  return null;
+}
+
 /** The first executable called `name` on PATH, as a full path (not resolved through symlinks: a venv's python must stay the venv's). */
 export async function whichOnPath(name: string, envPath = process.env.PATH ?? ""): Promise<string | null> {
   for (const dir of envPath.split(path.delimiter)) {
@@ -201,27 +305,37 @@ export async function detectTestRunner(root: string, override?: string): Promise
   try { const pkg = JSON.parse(await fs.readFile(path.join(root, "package.json"), "utf8")); script = String(pkg.scripts?.test ?? ""); declaresDeps = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).length > 0; } catch { /* none */ }
   const real = script && !/no test specified/i.test(script);
   const plainNode = /^[ \t]*node\s+--test\b/.test(script);
+  // A plain `node --test [args]` script is run as written (it needs no node_modules): Node's own default patterns find
+  // test/**/*.js, *-test.js and the like, which the *.test.js search below would miss. Shell syntax goes the npm way.
+  if (plainNode && !/[;&|<>`$()'"\\]/.test(script)) return { kind: "node", command: script.trim().split(/\s+/), timeoutSec: 90 };
   // Dependencies must be installed for the script to mean anything; a script that runs node itself in a project that declares none (a zero-dependency library) needs no node_modules.
-  if (real && !plainNode && ((!declaresDeps && /^[ \t]*node\b/.test(script)) || (await exists(path.join(root, "node_modules"))))) return { kind: "npm", command: await packageManagerTest(root), timeoutSec: 180 };
+  if (real && ((!declaresDeps && /^[ \t]*node\b/.test(script)) || (await exists(path.join(root, "node_modules"))))) return { kind: "npm", command: await packageManagerTest(root), timeoutSec: 180 };
+  // A Go or Rust module at the root with no package.json there is a Go or Rust project, even when a folder inside it
+  // holds node:test files (gh-aw: Go at the root, JavaScript actions in actions/setup/js; its Go changes went unchecked).
+  if (!(await exists(path.join(root, "package.json")))) {
+    if (await exists(path.join(root, "go.mod"))) return { kind: "go", command: ["go", "test", "-count=1", "-v", "./..."], timeoutSec: 240 };
+    if (await exists(path.join(root, "Cargo.toml"))) return { kind: "cargo", command: ["cargo", "test"], timeoutSec: 300 };
+  }
   if (await findFile(root, async (name, full) => /\.test\.[mc]?js$/.test(name) && /node:test/.test(await fs.readFile(full, "utf8").catch(() => "")))) {
     return { kind: "node", command: ["node", "--test"], timeoutSec: 90 };
   }
   // pytest: test_*.py or *_test.py, run with the project's own environment when it has one.
   const rootTestPy = (await exists(path.join(root, "tests.py"))) ? "tests.py" : (await exists(path.join(root, "test.py"))) ? "test.py" : "";
-  if (rootTestPy || (await findFile(root, (name) => /^(test_.*|.*_test)\.py$/.test(name)))) {
-    const venv = [".venv/bin/python", "venv/bin/python"].map((p) => path.join(root, p));
-    let py = "python3";
-    for (const v of venv) if (await exists(v)) { py = v; break; }
+  // A project that configures pytest is a pytest project even when its files use another naming (measured: PyGithub
+  // sets python_files = "tests/*.py", and its 1000+ tests went unrun as "no test runner found").
+  if (rootTestPy || (await pytestConfigured(root)) || (await findFile(root, (name) => /^(test_.*|.*_test)\.py$/.test(name)))) {
+    let py = (await venvPython(root)) ?? (process.platform === "win32" ? "python" : "python3");
     // Only when pytest is installed for that Python: otherwise every version would "fail" for no reason.
     if (!(await canRun(py, ["-m", "pytest", "--version"]))) return null;
     // The interpreter that was just checked, by its full path: the sandbox the tools run in has its own PATH, where
     // a bare `python3` can be another Python without pytest (measured: run_tests said "0 passed, 1 failed").
-    if (py === "python3") py = (await whichOnPath("python3")) ?? py;
+    if (py === "python3" || py === "python") py = (await whichOnPath(process.platform === "win32" ? "python.exe" : py)) ?? py;
     // A lone test.py / tests.py at the root is not collected by pytest's default patterns: name it.
-    return { kind: "pytest", command: [py, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", ...(rootTestPy && !(await findFile(root, (name) => /^(test_.*|.*_test)\.py$/.test(name))) ? [rootTestPy] : [])], timeoutSec: 180 };
+    return { kind: "pytest", command: [py, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--continue-on-collection-errors", ...(rootTestPy && !(await findFile(root, (name) => /^(test_.*|.*_test)\.py$/.test(name))) ? [rootTestPy] : [])], timeoutSec: 180 };
   }
   if (await exists(path.join(root, "go.mod"))) return { kind: "go", command: ["go", "test", "-count=1", "-v", "./..."], timeoutSec: 240 };
   if (await exists(path.join(root, "Cargo.toml"))) return { kind: "cargo", command: ["cargo", "test"], timeoutSec: 300 };
+  if (await dotnetTestProject(root)) return { kind: "dotnet", command: ["dotnet", "test", "--nologo"], timeoutSec: 600 };
   if (await makeHasTest(root)) return { kind: "make", command: ["make", "test"], timeoutSec: 240 };
   return null;
 }
@@ -244,7 +358,9 @@ export function readTestOutput(output: string, errored: boolean): { passed: numb
   let failed = (plain.match(/^not ok \d+ - (?![^\n]*#[ \t]*(?:SKIP|TODO)\b)/gim) ?? []).length;
   const names = [...plain.matchAll(/^not ok \d+ - (.+)$/gm)].map((m) => m[1].trim());
   // node:test summary, TAP ("# pass 84") or spec reporter ("ℹ pass 84"): the most reliable count when present.
-  const sumPass = num(/^[ \t]*[#ℹ]\s*pass (\d+)[ \t]*$/m), sumFail = num(/^[ \t]*[#ℹ]\s*fail (\d+)[ \t]*$/m);
+  // Every summary counts: an npm workspaces run (or several test files run one after another) prints one per run.
+  const sumAll = (re: RegExp) => { let n: number | null = null; for (const m of plain.matchAll(re)) n = (n ?? 0) + Number(m[1]); return n; };
+  const sumPass = sumAll(/^[ \t]*[#ℹ]\s*pass (\d+)[ \t]*$/gm), sumFail = sumAll(/^[ \t]*[#ℹ]\s*fail (\d+)[ \t]*$/gm);
   if (sumPass !== null || sumFail !== null) {
     passed = sumPass ?? 0; failed = sumFail ?? 0;
     for (const m of plain.matchAll(/^[ \t]*✖\s+(.+?)(?:\s+\([\d.]+m?s\))?[ \t]*$/gm)) if (!/^failing tests:?$/i.test(m[1])) names.push(m[1]);
@@ -256,6 +372,11 @@ export function readTestOutput(output: string, errored: boolean): { passed: numb
   if (!passed && !failed && /^[ \t]*--- (?:PASS|FAIL): /m.test(plain)) {
     // go test -v: one "--- PASS: TestX (0.00s)" or "--- FAIL: TestX" per top-level test (subtests are indented and counted with them).
     for (const m of plain.matchAll(/^--- (PASS|FAIL): (\S+)/gm)) { if (m[1] === "PASS") passed++; else { failed++; names.push(m[2]!); } }
+  }
+  if (!passed && !failed && /Failed:\s+\d+, Passed:\s+\d+/.test(plain)) {
+    // dotnet test: "Passed!  - Failed:     0, Passed:    12, Skipped: ..." once per test project.
+    for (const m of plain.matchAll(/Failed:\s+(\d+), Passed:\s+(\d+)/g)) { failed += Number(m[1]); passed += Number(m[2]); }
+    for (const m of plain.matchAll(/^\s*Failed\s+(\S+)(?:\s+\[[^\]]*\])?\s*$/gm)) names.push(m[1]!);
   }
   if (!passed && !failed && /^test result: /m.test(plain)) {
     // cargo test (libtest): "test result: FAILED. 2 passed; 1 failed; ..." once per test binary.
@@ -282,16 +403,22 @@ export function readTestOutput(output: string, errored: boolean): { passed: numb
  * For a project with no tests: a runner for the checks Apex writes from the request. JavaScript runs them with
  * node:test; Python with pytest when it is installed for the project's Python. Null for anything else.
  */
-export async function checksOnlyRunner(root: string): Promise<TestRunner | null> {
+export async function checksOnlyRunner(root: string, changed: string[] = []): Promise<TestRunner | null> {
   const names = async (dir: string) => fs.readdir(dir).catch(() => [] as string[]);
   const top = await names(root);
   const src = await names(path.join(root, "src"));
-  if (top.includes("package.json") || [...top, ...src].some((n) => /\.(m?js|cjs)$/.test(n))) return { kind: "node", command: ["node", "--test"], timeoutSec: 60 };
-  if (top.some((n) => n === "pyproject.toml" || n === "requirements.txt" || n === "setup.py" || /\.py$/.test(n)) || src.some((n) => /\.py$/.test(n))) {
-    let py = "python3";
-    for (const v of [".venv/bin/python", "venv/bin/python"].map((p) => path.join(root, p))) if (await exists(v)) { py = v; break; }
-    if (await canRun(py, ["-m", "pytest", "--version"])) return { kind: "pytest", command: [py, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider"], timeoutSec: 120 };
+  // The changed code is all Python: Python checks, even when the repository also has a package.json for its tooling
+  // (measured: semantica, a Python CLI fix checked with node --test from outside; no check could pass on either side).
+  const code = changed.filter((f) => /\.(?:py|[cm]?[jt]sx?)$/.test(f));
+  const pyOnly = code.length > 0 && code.every((f) => f.endsWith(".py"));
+  if (!pyOnly && (top.includes("package.json") || [...top, ...src].some((n) => /\.(m?js|cjs)$/.test(n)))) return { kind: "node", command: ["node", "--test"], timeoutSec: 60 };
+  if (pyOnly || top.some((n) => n === "pyproject.toml" || n === "requirements.txt" || n === "setup.py" || /\.py$/.test(n)) || src.some((n) => /\.py$/.test(n))) {
+    const py = (await venvPython(root)) ?? (process.platform === "win32" ? "python" : "python3");
+    if (await canRun(py, ["-m", "pytest", "--version"])) return { kind: "pytest", command: [py, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--continue-on-collection-errors"], timeoutSec: 120 };
   }
+  // C/C++ and .NET: the checks are their own program or test class (see frameworkCheckCommand); compiling takes longer.
+  if (await dotnetTestProject(root)) return { kind: "dotnet", command: ["dotnet", "test"], timeoutSec: 300 };
+  if (await cLanguage(root)) return { kind: "cc", command: ["cc"], timeoutSec: 180 };
   return null;
 }
 
@@ -390,6 +517,9 @@ export function testSandboxProfile(o: { writable: string[]; readable?: string[];
     path.join(path.dirname(real(os.tmpdir())), "C"),
     ...[env.GOCACHE, env.GOMODCACHE, env.UV_CACHE_DIR, env.XDG_CACHE_HOME, env.npm_config_cache].filter((v): v is string => Boolean(v && path.isAbsolute(v))),
   ].filter((p) => existsSync(p)).map(real);
+  // A cache folder moved to another disk and linked back (~/Library/Caches/go-build -> /Volumes/x/go-build) is written
+  // through its target: allow those targets too, but only outside the home folder, so a link can never open a private folder.
+  caches.push(...linkedCaches(caches, h));
   for (const dir of inHome(".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker", ".config/gcloud", ".config/gh", ".config/op", ".claude", ".codex", ".gemini", ".cursor", ".config/github-copilot", ".config/anthropic", ".openai", "Library/Keychains", "Library/Cookies", "Library/Application Support", "Library/Mail", "Library/Messages", "Library/Safari")) lines.push(`(deny file-read* (subpath ${q(dir)}))`);
   for (const file of inHome(".netrc", ".npmrc", ".pypirc", ".git-credentials", ".yarnrc.yml", ".cargo/credentials", ".cargo/credentials.toml", ".pgpass", ".vault-token", ".zsh_history", ".bash_history", ".python_history", ".node_repl_history")) lines.push(`(deny file-read* (literal ${q(file)}))`);
   // Dotfiles directly in the home folder (shell profiles with exported tokens, tool configs, histories) are not readable,
@@ -485,4 +615,11 @@ export function inTestSandbox(profile: string, file: string, args: string[]): { 
   if (profile.startsWith(BWRAP_PREFIX)) return inLinuxSandbox(profile, file, args);
   if (profile.startsWith(WIN_PREFIX)) return inWindowsSandbox(profile, file, args);
   return { file: SANDBOX_EXEC, args: ["-p", profile, file, ...args] };
+}
+
+/** pytest settings in pyproject.toml, pytest.ini, setup.cfg or tox.ini. */
+export async function pytestConfigured(root: string): Promise<boolean> {
+  const read = (f: string) => fs.readFile(path.join(root, f), "utf8").catch(() => "");
+  if (await exists(path.join(root, "pytest.ini"))) return true;
+  return /^\[tool\.pytest\.ini_options\]/m.test(await read("pyproject.toml")) || /^\[tool:pytest\]/m.test(await read("setup.cfg")) || /^\[pytest\]/m.test(await read("tox.ini"));
 }
